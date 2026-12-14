@@ -1,0 +1,560 @@
+#include "MainComponent.h"
+#include "Engine.h"
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <array>
+#include <cmath>
+
+namespace
+{
+using namespace juce;
+
+const Colour ink (0xff101516), surface (0xff1b2325), key (0xff2b393c),
+             paper (0xffedf4f2), dim (0xffb4c4c4), mint (0xff72e5be),
+             amber (0xffffc776), red (0xffff746c);
+
+String pc (int slot) { return "PC " + String (slot).paddedLeft ('0', 3); }
+
+String estimate (int device, int fx, double hz)
+{
+    if (hz <= 0 || device < 0 || fx < 0) return "Latency unavailable";
+    return "Est. " + String (1000.0 * (device + fx) / hz, 2) + " ms   /   I/O "
+         + String (device) + " + FX " + String (fx) + " samples";
+}
+
+void style (TextButton& b, Colour bg, Colour fg)
+{
+    b.setColour (TextButton::buttonColourId, bg);
+    b.setColour (TextButton::textColourOffId, fg);
+}
+
+void label (Component& parent, Label& l, float size, Colour colour)
+{
+    parent.addAndMakeVisible (l);
+    l.setFont (FontOptions (size, Font::bold));
+    l.setColour (Label::textColourId, colour);
+    l.setJustificationType (Justification::centredLeft);
+}
+
+struct Meter final : Component
+{
+    explicit Meter (String text) : title (std::move (text)) {}
+    void update (float peak)
+    {
+        level = jmax (level * 0.85f, std::isfinite (peak) ? peak : 0.0f);
+        clip = peak >= 1.0f || ! std::isfinite (peak) ? 35 : jmax (0, clip - 1);
+        repaint();
+    }
+    void paint (Graphics& g) override
+    {
+        auto r = getLocalBounds();
+        g.setFont (FontOptions (13.0f, Font::bold));
+        g.setColour (dim);
+        g.drawText (title, r.removeFromLeft (36), Justification::centredLeft);
+        g.setColour (clip > 0 ? red : key);
+        g.drawText ("CLIP", r.removeFromRight (39), Justification::centredRight);
+        auto bar = r.withSizeKeepingCentre (r.getWidth(), 8).toFloat();
+        g.setColour (key);
+        g.fillRoundedRectangle (bar, 3);
+        const float db = Decibels::gainToDecibels (level, -60.0f);
+        g.setColour (db >= 0 ? red : db >= -6 ? amber : mint);
+        g.fillRoundedRectangle (bar.removeFromLeft (bar.getWidth() * jlimit (0.0f, 1.0f, 1.0f + db / 60.0f)), 3);
+    }
+    String title;
+    float level = 0.0f;
+    int clip = 0;
+};
+
+struct FxRow final : Component
+{
+    FxRow()
+    {
+        label (*this, title, 17, paper);
+        label (*this, delay, 13, dim);
+        for (auto* b : { &toggle, &edit, &up, &down, &remove })
+            addAndMakeVisible (*b);
+        style (remove, key, red);
+    }
+    void resized() override
+    {
+        auto line = getLocalBounds().reduced (8, 6);
+        toggle.setBounds (line.removeFromLeft (74).reduced (2));
+        remove.setBounds (line.removeFromRight (68).reduced (2));
+        down.setBounds (line.removeFromRight (56).reduced (2));
+        up.setBounds (line.removeFromRight (44).reduced (2));
+        edit.setBounds (line.removeFromRight (60).reduced (2));
+        title.setBounds (line.removeFromTop (25));
+        delay.setBounds (line);
+    }
+    void paint (Graphics& g) override
+    {
+        g.setColour (surface);
+        g.fillRoundedRectangle (getLocalBounds().reduced (0, 2).toFloat(), 8);
+    }
+    Label title, delay;
+    TextButton toggle, edit { "Edit" }, up { "Up" }, down { "Down" }, remove { "Remove" };
+};
+
+class LivePanel final : public Component, public FileDragAndDropTarget, private Timer
+{
+public:
+    LivePanel()
+    {
+        theme.setColour (TextButton::buttonColourId, key);
+        theme.setColour (TextButton::textColourOffId, paper);
+        theme.setColour (TextEditor::backgroundColourId, surface);
+        theme.setColour (TextEditor::focusedOutlineColourId, mint);
+        theme.setColour (ComboBox::backgroundColourId, surface);
+        setLookAndFeel (&theme);
+        setOpaque (true);
+        addAndMakeVisible (board);
+        label (board, current, 26, paper);
+        label (board, device, 15, dim);
+        label (board, bankTitle, 16, mint);
+        label (board, chainTitle, 17, mint);
+        label (board, latency, 15, paper);
+        label (board, statusLine, 15, dim);
+        label (board, empty, 21, dim);
+        label (board, slotTitle, 14, dim);
+        empty.setJustificationType (Justification::centred);
+        empty.setText ("Drop a .vst3 file or bundle here", dontSendNotification);
+        chainTitle.setText ("SIGNAL CHAIN", dontSendNotification);
+        for (auto* b : { &previous, &next, &add, &settings, &mute, &save, &load, &prepare })
+            board.addAndMakeVisible (*b);
+        board.addAndMakeVisible (viewport);
+        board.addAndMakeVisible (input);
+        board.addAndMakeVisible (inMeter);
+        board.addAndMakeVisible (outMeter);
+        board.addAndMakeVisible (preset);
+        board.addAndMakeVisible (showLatency);
+        board.addAndMakeVisible (instant);
+        viewport.setViewedComponent (&rack, false);
+        viewport.setScrollBarsShown (true, false);
+        style (add, mint, ink);
+        style (save, mint, ink);
+        preset.setInputRestrictions (48);
+        preset.setTextToShowWhenEmpty ("Preset name", dim);
+        input.setTextWhenNothingSelected ("No active input");
+        input.onChange = [this] { if (input.getSelectedId() > 0) engine.setInputChannel (input.getSelectedId() - 1); };
+        showLatency.setToggleState (true, dontSendNotification);
+        showLatency.onClick = [this] { latency.setVisible (showLatency.getToggleState()); };
+        previous.onClick = [this] { select (selected - 8); };
+        next.onClick = [this] { select (selected + 8); };
+        for (int i = 0; i < 8; ++i)
+        {
+            auto& slot = slots[(size_t) i];
+            board.addAndMakeVisible (slot);
+            slot.onClick = [this, i]
+            {
+                select (selected / 8 * 8 + i);
+                if (instant.getToggleState() && engine.ready (selected)) recall();
+            };
+        }
+        save.onClick = [this] { saveSelected(); };
+        load.onClick = [this] { recall(); };
+        prepare.onClick = [this]
+        {
+            if (report (engine.preload (selected), pc (selected) + " ready for MIDI."))
+                refreshBank();
+        };
+        settings.onClick = [this] { openSettings(); };
+        mute.onClick = [this] { toggleMute(); };
+        add.onClick = [this] { browse(); };
+        select (0);
+        refreshChain();
+        updateMute();
+        setSize (1040, 680);
+        setWantsKeyboardFocus (true);
+    }
+
+    ~LivePanel() override
+    {
+        stopTimer();
+        engine.setMuted (true);
+        dialog.deleteAndZero();
+        viewport.setViewedComponent (nullptr, false);
+        setLookAndFeel (nullptr);
+    }
+
+    bool smokeCheck()
+    {
+        if (! engine.muted() || previous.isEnabled() || ! next.isEnabled()) return false;
+        next.onClick();
+        if (selected != 8 || ! previous.isEnabled()) return false;
+        select (127);
+        if (next.isEnabled() || ! slots.back().getButtonText().startsWith ("PC 127")) return false;
+        select (0);
+        return true;
+    }
+
+    void start()
+    {
+        report (engine.start(), "Start with low monitor volume. Choose Audio + MIDI, then unmute.");
+        timerCallback();
+        startTimerHz (25);
+    }
+
+    void paint (Graphics& g) override { g.fillAll (ink); }
+    void paintOverChildren (Graphics& g) override
+    {
+        if (hover)
+        {
+            g.setColour (mint);
+            g.drawRoundedRectangle (getLocalBounds().reduced (5).toFloat(), 8, 3);
+        }
+    }
+
+    void resized() override
+    {
+        board.setBounds (getLocalBounds());
+        auto area = getLocalBounds().reduced (20, 12);
+        auto head = area.removeFromTop (60);
+        mute.setBounds (head.removeFromRight (166).reduced (4));
+        settings.setBounds (head.removeFromRight (132).reduced (4));
+        auto meters = head.removeFromRight (jmin (270, head.getWidth() / 2)).reduced (10, 4);
+        inMeter.setBounds (meters.removeFromTop (26));
+        outMeter.setBounds (meters);
+        current.setBounds (head.removeFromTop (36));
+        device.setBounds (head);
+        area.removeFromTop (10);
+        statusLine.setBounds (area.removeFromBottom (34));
+        auto stats = area.removeFromBottom (34);
+        instant.setBounds (stats.removeFromLeft (262));
+        showLatency.setBounds (stats.removeFromLeft (125));
+        latency.setBounds (stats);
+        auto left = area.removeFromLeft (262);
+        area.removeFromLeft (22);
+        auto bar = left.removeFromTop (42);
+        previous.setBounds (bar.removeFromLeft (45).reduced (2));
+        next.setBounds (bar.removeFromRight (45).reduced (2));
+        bankTitle.setBounds (bar);
+        auto actions = left.removeFromBottom (42);
+        save.setBounds (actions.removeFromRight (74).reduced (2));
+        load.setBounds (actions.removeFromRight (89).reduced (2));
+        prepare.setBounds (actions.reduced (2));
+        preset.setBounds (left.removeFromBottom (36).reduced (2));
+        slotTitle.setBounds (left.removeFromBottom (24));
+        for (int i = 0; i < 8; ++i)
+            slots[(size_t) i].setBounds (left.removeFromTop (left.getHeight() / (8 - i)).reduced (2));
+        auto strip = area.removeFromTop (42);
+        add.setBounds (strip.removeFromRight (125).reduced (2));
+        chainTitle.setBounds (strip.removeFromLeft (135));
+        input.setBounds (strip.reduced (10, 3));
+        area.removeFromTop (4);
+        viewport.setBounds (area);
+        empty.setBounds (area);
+        positionRows();
+    }
+
+    bool keyPressed (const KeyPress& k) override
+    {
+        if (k == KeyPress::escapeKey)
+        {
+            engine.setMuted (true);
+            updateMute();
+            return true;
+        }
+        if (preset.hasKeyboardFocus (true) || k.getModifiers().isAnyModifierKeyDown()) return false;
+        const int number = k.getTextCharacter() - '1';
+        if (number < 0 || number >= 8) return false;
+        const int index = selected / 8 * 8 + number;
+        if (engine.ready (index))
+        {
+            select (index);
+            recall();
+        }
+        return true;
+    }
+
+    bool isInterestedInFileDrag (const StringArray& files) override
+    {
+        for (auto& path : files)
+            if (path.endsWithIgnoreCase (".vst3")) return true;
+        return false;
+    }
+    void fileDragEnter (const StringArray&, int, int) override { hover = true; repaint(); }
+    void fileDragExit (const StringArray&) override { hover = false; repaint(); }
+    void filesDropped (const StringArray& files, int, int) override
+    {
+        hover = false;
+        repaint();
+        for (const auto& path : files)
+            if (path.endsWithIgnoreCase (".vst3") && ! addFile (File (path))) break;
+    }
+
+private:
+    void browse()
+    {
+        auto folder = File::getSpecialLocation (File::globalApplicationsDirectory)
+                          .getChildFile ("Common Files/VST3");
+        chooser = std::make_unique<FileChooser> ("Select VST3 files or bundles", folder, "*.vst3", false);
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles
+                            | FileBrowserComponent::canSelectDirectories | FileBrowserComponent::canSelectMultipleItems,
+            [safe = SafePointer<LivePanel> (this)] (const FileChooser& dialog)
+            {
+                if (safe == nullptr) return;
+                for (const auto& file : dialog.getResults())
+                    if (! safe->addFile (file)) break;
+            });
+    }
+
+    bool addFile (const File& file)
+    {
+        if (! file.hasFileExtension ("vst3"))
+            return report ("Select a .vst3 file or bundle.");
+        return report (engine.addPlugin (file), "Added " + file.getFileName());
+    }
+
+    void openSettings()
+    {
+        if (dialog != nullptr) { dialog->toFront (true); return; }
+        engine.setMuted (true);
+        updateMute();
+        DialogWindow::LaunchOptions opts;
+        opts.dialogTitle = "Audio + MIDI   /   Output muted";
+        opts.dialogBackgroundColour = surface;
+        opts.useNativeTitleBar = true;
+        opts.resizable = true;
+        opts.componentToCentreAround = this;
+        auto* selector = new AudioDeviceSelectorComponent (engine.deviceManager(), 1, 64, 1, 2,
+                                                            true, false, false, false);
+        selector->setSize (600, 540);
+        opts.content.setOwned (selector);
+        dialog = opts.launchAsync();
+        report ({}, "Output muted for setup. Select MIDI inputs for Program Change, then unmute manually.");
+    }
+
+    void toggleMute()
+    {
+        if (engine.muted() && (engine.sampleRate() <= 0 || input.getSelectedId() == 0))
+        {
+            report ("Choose an audio device and guitar input in Audio + MIDI first.");
+            return;
+        }
+        engine.setMuted (! engine.muted());
+        updateMute();
+    }
+
+    void updateMute()
+    {
+        mute.setButtonText (engine.muted() ? "MUTED  /  Enable" : "LIVE  /  Mute [Esc]");
+        style (mute, engine.muted() ? amber : red, ink);
+    }
+
+    void select (int slot)
+    {
+        selected = jlimit (0, 127, slot);
+        preset.setText (engine.presetName (selected), false);
+        refreshBank();
+    }
+
+    void refreshBank()
+    {
+        const int base = selected / 8 * 8;
+        previous.setEnabled (base > 0);
+        next.setEnabled (base < 120);
+        bankTitle.setText ("  BANK " + String (1 + base / 8) + " / 16", dontSendNotification);
+        for (int i = 0; i < 8; ++i)
+        {
+            const int slot = base + i;
+            auto& b = slots[(size_t) i];
+            const auto name = engine.presetName (slot);
+            const bool ready = engine.ready (slot);
+            b.setButtonText (pc (slot) + "    " + (name.isEmpty() ? "Empty" : name)
+                             + (ready ? "  [Ready]" : ""));
+            style (b, slot == engine.activeSlot() ? mint : slot == selected ? amber : surface,
+                   slot == engine.activeSlot() || slot == selected ? ink : ready ? paper : dim);
+        }
+        const bool exists = engine.presetName (selected).isNotEmpty();
+        load.setEnabled (exists);
+        wasReady = engine.ready (selected);
+        prepare.setEnabled (exists && ! wasReady);
+        slotTitle.setText ("Save to " + pc (selected), dontSendNotification);
+    }
+
+    void saveSelected()
+    {
+        const auto name = preset.getText().trim();
+        if (name.isEmpty()) { report ("Enter a preset name before saving."); return; }
+        auto finish = [safe = SafePointer<LivePanel> (this), target = selected, name] (int result)
+        {
+            if (result && safe != nullptr
+                && safe->report (safe->engine.savePreset (target, name), "Saved " + pc (target)))
+                safe->select (target);
+        };
+        if (engine.presetName (selected).isEmpty()) { finish (1); return; }
+        AlertWindow::showOkCancelBox (MessageBoxIconType::WarningIcon, "Overwrite " + pc (selected) + "?",
+            "Replace \"" + engine.presetName (selected) + "\" with the current chain?",
+            "Overwrite", "Cancel", this, ModalCallbackFunction::create (finish));
+    }
+
+    void recall()
+    {
+        report (engine.recall (selected), "Recalled " + pc (selected));
+        refreshBank();
+    }
+
+    void positionRows()
+    {
+        rack.setSize (jmax (1, viewport.getWidth() - viewport.getScrollBarThickness() - 3),
+                      jmax (1, (int) rows.size() * 62));
+        int y = 0;
+        for (auto& row : rows)
+        {
+            row->setBounds (0, y, rack.getWidth(), 62);
+            y += 62;
+        }
+    }
+
+    void refreshChain()
+    {
+        // Only rebuild on the timer, never destroy a button from its own callback.
+        const auto plugins = engine.plugins();
+        while (rows.size() > plugins.size()) rows.pop_back();
+        while (rows.size() < plugins.size())
+        {
+            const int index = (int) rows.size();
+            auto& row = *rows.emplace_back (std::make_unique<FxRow>());
+            rack.addAndMakeVisible (row);
+            row.edit.onClick = [this, index] { report (engine.openEditor (index)); };
+            row.up.onClick = [this, index] { report (engine.movePlugin (index, -1)); };
+            row.down.onClick = [this, index] { report (engine.movePlugin (index, 1)); };
+            row.remove.onClick = [this, index] { report (engine.removePlugin (index)); };
+            row.toggle.onClick = [this, index]
+            {
+                auto now = engine.plugins();
+                if (index < (int) now.size()) report (engine.setBypass (index, ! now[(size_t) index].bypassed));
+            };
+        }
+        for (size_t i = 0; i < plugins.size(); ++i)
+        {
+            auto& row = *rows[i];
+            const auto& fx = plugins[i];
+            row.title.setText (String ((int) i + 1) + "   " + fx.name, dontSendNotification);
+            row.title.setColour (Label::textColourId, fx.bypassed ? dim : paper);
+            row.delay.setText (showLatency.getToggleState() ? String (fx.latency) + " samples" : "VST3",
+                               dontSendNotification);
+            row.toggle.setButtonText (fx.bypassed ? "Bypass" : "ON");
+            style (row.toggle, fx.bypassed ? key : mint, fx.bypassed ? dim : ink);
+            row.up.setEnabled (i != 0);
+            row.down.setEnabled (i + 1 < plugins.size());
+        }
+        empty.setVisible (rows.empty());
+        positionRows();
+    }
+
+    bool report (String error, String success = {})
+    {
+        const bool ok = error.isEmpty();
+        if (! ok || success.isNotEmpty())
+        {
+            message = ok ? success : error;
+            statusLine.setColour (Label::textColourId, ok ? paper : amber);
+            messageTicks = ok ? 100 : 225;
+            statusLine.setText (message, dontSendNotification);
+        }
+        return ok;
+    }
+
+    void refreshInput()
+    {
+        StringArray channels;
+        if (auto* d = engine.deviceManager().getCurrentAudioDevice())
+        {
+            const auto active = d->getActiveInputChannels();
+            const auto names = d->getInputChannelNames();
+            for (int i = active.findNextSetBit (0); i >= 0; i = active.findNextSetBit (i + 1))
+                channels.add ("IN " + String (i + 1) + "   " + names[i]);
+        }
+        if (channels != lastInputs)
+        {
+            lastInputs = channels;
+            input.clear (dontSendNotification);
+            input.addItemList (channels, 1);
+        }
+        if (! channels.isEmpty() && ! isPositiveAndBelow (engine.inputChannel(), channels.size()))
+            engine.setInputChannel (0);
+        input.setSelectedId (channels.isEmpty() ? 0 : engine.inputChannel() + 1, dontSendNotification);
+    }
+
+    void timerCallback() override
+    {
+        inMeter.update (engine.inputPeak());
+        outMeter.update (engine.peak());
+        if (messageTicks > 0) --messageTicks;
+        if (++tick % 5 != 1 && lastSlot == engine.activeSlot()) return;
+        refreshInput();
+        refreshChain();
+        updateMute();
+        if (lastSlot != engine.activeSlot())
+        {
+            lastSlot = engine.activeSlot();
+            refreshBank();
+        }
+        // Device changes can invalidate preloaded chains without a preset change.
+        if (wasReady != engine.ready (selected)) refreshBank();
+        current.setText (lastSlot >= 0 ? pc (lastSlot) + "   " + engine.presetName (lastSlot)
+                                       : "Live VST Host", dontSendNotification);
+        const auto hz = engine.sampleRate();
+        const int cpu = roundToInt (engine.deviceManager().getCpuUsage() * 100);
+        device.setColour (Label::textColourId, cpu >= 85 ? amber : dim);
+        device.setText (hz > 0 ? engine.deviceManager().getCurrentAudioDeviceType() + "  /  "
+                        + String (hz / 1000.0, 1) + " kHz  /  " + String (engine.blockSize())
+                        + " smp  /  CPU " + String (cpu) + "%" : "Audio offline", dontSendNotification);
+        latency.setText (estimate (engine.deviceLatency(), engine.pluginLatency(), hz), dontSendNotification);
+        if (messageTicks == 0)
+        {
+            const auto state = engine.status();
+            statusLine.setColour (Label::textColourId, state.isEmpty() ? dim : amber);
+            statusLine.setText (state.isEmpty() ? "Preload before playing. Keys 1-8 recall ready slots in this bank. MIDI: PC 0-127."
+                                                : state, dontSendNotification);
+        }
+    }
+
+    LiveEngine engine;
+    LookAndFeel_V4 theme;
+    Component board, rack;
+    Viewport viewport;
+    std::vector<std::unique_ptr<FxRow>> rows;
+    std::array<TextButton, 8> slots;
+    Label current, device, statusLine, chainTitle, empty, bankTitle, latency, slotTitle;
+    Meter inMeter { "IN" }, outMeter { "OUT" };
+    TextButton previous { "<" }, next { ">" }, settings { "Audio + MIDI" }, mute,
+               add { "+  Add VST3" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };
+    ToggleButton showLatency { "Latency" }, instant { "One-click recall (ready slots)" };
+    ComboBox input;
+    TextEditor preset;
+    String message;
+    StringArray lastInputs;
+    int selected = 0, lastSlot = -2, messageTicks = 0;
+    unsigned tick = 0;
+    bool hover = false, wasReady = false;
+    std::unique_ptr<FileChooser> chooser;
+    SafePointer<DialogWindow> dialog;
+};
+}
+
+std::unique_ptr<juce::Component> makeLivePanel()
+{
+    auto panel = std::make_unique<LivePanel>();
+    juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<LivePanel> (panel.get())]
+    {
+        if (safe != nullptr) safe->start();
+    });
+    return panel;
+}
+
+int runUiSmokeTest()
+{
+    LivePanel panel;
+    if (! panel.isInterestedInFileDrag ({ "Test.VsT3" })
+        || panel.isInterestedInFileDrag ({ "Test.dll", "Track.wav" })) return 1;
+    if (! estimate (128, 64, 48000).contains ("4.00 ms")
+        || ! estimate (128, 64, 0).contains ("unavailable")) return 2;
+    if (! panel.smokeCheck()) return 4;
+    for (auto size : { juce::Point<int> (860, 550), juce::Point<int> (1040, 680) })
+    {
+        panel.setSize (size.x, size.y);
+        if (! panel.createComponentSnapshot (panel.getLocalBounds()).isValid()) return 3;
+    }
+    return 0;
+}

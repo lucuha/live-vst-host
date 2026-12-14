@@ -1,2 +1,43 @@
-# live-vst-host
-Low-latency Windows VST3 host for live guitar effects.
+# Live VST Host
+
+Windows x64 向けの、ギターのライブ演奏用 VST3 ホストです。
+
+## ビルド
+
+Visual Studio 2022 の C++ デスクトップ開発、Windows SDK、CMake 3.22 以降、Git を用意します。
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release --parallel 4
+ctest --test-dir build -C Release --output-on-failure
+```
+
+JUCE は固定コミットから取得します。取得済みのソースを使うには
+`-DLIVEHOST_JUCE_DIR=C:/path/to/JUCE` を指定します。
+`-DLIVEHOST_ASIO=OFF` で ASIO なしのビルドができます。
+ASIO を選ぶ場合はオーディオインターフェースの対応ドライバーを別途用意してください。
+プラグインやデバイスドライバーは同梱しません。
+依存先のライセンスは [JUCE](https://github.com/juce-framework/JUCE/blob/e929d107f59a7d14d826236bbe66fcc4ee46fdc8/LICENSE.md)
+と同梱 ASIO SDK の条件を確認してください。本リポジトリは個人の検証用で、バイナリは公開配布していません。
+
+## 使い方
+
+1. **Audio + MIDI** で WASAPI（共有または排他）／ASIO とギター入力を選択します。
+2. **Add VST3** またはエクスプローラーからのドラッグ＆ドロップで、信頼済みの VST3 を追加します。チェーンの上下移動、バイパス、個別エディターが使えます。
+3. **Save** で番号付きのプリセットを保存します。再起動やデバイス変更後は、MIDI で使う番号を **Preload** して、準備済み表示を確認します。MIDI PC は生の番号 0〜127、キー 1〜8 は現在のバンクです。
+4. 出力を絞ってミュートを解除。アプリにフォーカスがある状態で Esc を押すと緊急ミュートです。
+
+アプリは `build/LiveVstHost_artefacts/Release/Live VST Host.exe` に生成されます。
+プリセットではローカルのファイルパスを使うため、別PCへ持ち運ぶ際はすべてのプラグインが同じ場所に必要です。VST3はホスト内で実行され、隔離されません。
+
+自動テストは起動、切替、合成音での音声処理を検証します。信頼できる手元の VST3 を
+`-DLIVEHOST_TEST_PLUGIN=C:/absolute/path/Effect.vst3` で指定すると、
+ロード・音声処理・保存復元・MIDI呼び出しも検証します。
+
+## ライブでの注意
+
+- 初回は出力を下げた状態で、入力・出力デバイス、チャンネルを設定してからミュートを解除してください。ドライバーのダイレクトモニターと同時に使うと原音が二重に聞こえます。
+- まず 48 kHz / 128 サンプルから始め、音切れがなければバッファを下げます。プラグインの設定でレイテンシーが変わる場合があります。
+- 表示するレイテンシーはドライバー報告値とプラグイン報告値による推定で、アナログ往復の実測ではありません。
+- MIDI で使うプリセットは本番前に準備してください。切替中は一時的に両チェーンを処理するため、CPU に余裕を残してください。任意のプラグイン・ドライバーで無音切れを保証するものではありません。
+- 実際のASIO機器入力と物理MIDIフットスイッチによる演奏テストは別途必要です。
