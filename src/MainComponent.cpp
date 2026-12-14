@@ -17,7 +17,7 @@ String pc (int slot) { return "PC " + String (slot).paddedLeft ('0', 3); }
 String estimate (int device, int fx, double hz)
 {
     if (hz <= 0 || device < 0 || fx < 0) return "Latency unavailable";
-    return "Est. " + String (1000.0 * (device + fx) / hz, 2) + " ms   /   I/O "
+    return "Est. " + String (1000.0 * (double (device) + fx) / hz, 2) + " ms   /   I/O "
          + String (device) + " + FX " + String (fx) + " samples";
 }
 
@@ -132,6 +132,8 @@ public:
         style (add, mint, ink);
         style (save, mint, ink);
         preset.setInputRestrictions (48);
+        // Let Esc bubble up to the panel's emergency mute even while naming a slot.
+        preset.setEscapeAndReturnKeysConsumed (false);
         preset.setTextToShowWhenEmpty ("Preset name", dim);
         input.setTextWhenNothingSelected ("No active input");
         input.onChange = [this] { if (input.getSelectedId() > 0) engine.setInputChannel (input.getSelectedId() - 1); };
@@ -183,7 +185,27 @@ public:
         select (127);
         if (next.isEnabled() || ! slots.back().getButtonText().startsWith ("PC 127")) return false;
         select (0);
-        return true;
+        if (preset.keyPressed (KeyPress (KeyPress::escapeKey))
+            || ! keyPressed (KeyPress (KeyPress::escapeKey))) return false;
+
+        // Simulate a device poll between a click and its queued onChange.
+        const StringArray channels { "IN 1", "IN 2" };
+        syncInput (channels);
+        input.setSelectedId (2, sendNotificationAsync);
+        syncInput (channels);
+        if (input.getSelectedId() != 2) return false;
+        input.onChange();
+        if (engine.inputChannel() != 1) return false;
+        syncInput ({ "IN 1" });
+        if (engine.inputChannel() != 0 || input.getSelectedId() != 1) return false;
+        syncInput ({});
+        if (input.getSelectedId() != 0) return false;
+        if (! keyPressed (KeyPress ('2', ModifierKeys::noModifiers, '2'))
+            || ! message.startsWith ("PC 001:")) return false;
+        bankReady[1] = true;
+        if (! bankNeedsRefresh()) return false;
+        refreshBank();
+        return ! bankNeedsRefresh();
     }
 
     void start()
@@ -262,6 +284,8 @@ public:
             select (index);
             recall();
         }
+        else if (engine.presetName (index).isEmpty()) report (pc (index) + ": empty slot.");
+        else report (pc (index) + ": not ready. Select the slot and use Preload first.");
         return true;
     }
 
@@ -330,7 +354,10 @@ private:
             report ("Choose an audio device and guitar input in Audio + MIDI first.");
             return;
         }
-        engine.setMuted (! engine.muted());
+        const bool enabling = engine.muted();
+        engine.setMuted (! enabling);
+        if (enabling && engine.muted())
+            report ("Output still muted. Check the audio device and plug-ins before retrying.");
         updateMute();
     }
 
@@ -347,6 +374,14 @@ private:
         refreshBank();
     }
 
+    bool bankNeedsRefresh() const
+    {
+        const int base = selected / 8 * 8;
+        for (int i = 0; i < 8; ++i)
+            if (bankReady[(size_t) i] != engine.ready (base + i)) return true;
+        return false;
+    }
+
     void refreshBank()
     {
         const int base = selected / 8 * 8;
@@ -359,6 +394,7 @@ private:
             auto& b = slots[(size_t) i];
             const auto name = engine.presetName (slot);
             const bool ready = engine.ready (slot);
+            bankReady[(size_t) i] = ready;
             b.setButtonText (pc (slot) + "    " + (name.isEmpty() ? "Empty" : name)
                              + (ready ? "  [Ready]" : ""));
             style (b, slot == engine.activeSlot() ? mint : slot == selected ? amber : surface,
@@ -366,8 +402,7 @@ private:
         }
         const bool exists = engine.presetName (selected).isNotEmpty();
         load.setEnabled (exists);
-        wasReady = engine.ready (selected);
-        prepare.setEnabled (exists && ! wasReady);
+        prepare.setEnabled (exists && ! engine.ready (selected));
         slotTitle.setText ("Save to " + pc (selected), dontSendNotification);
     }
 
@@ -465,12 +500,17 @@ private:
             for (int i = active.findNextSetBit (0); i >= 0; i = active.findNextSetBit (i + 1))
                 channels.add ("IN " + String (i + 1) + "   " + names[i]);
         }
-        if (channels != lastInputs)
-        {
-            lastInputs = channels;
-            input.clear (dontSendNotification);
-            input.addItemList (channels, 1);
-        }
+        syncInput (channels);
+    }
+
+    void syncInput (const StringArray& channels)
+    {
+        // ComboBox.onChange is asynchronous. A timer poll must not revert a
+        // fresh selection to the old engine index while that callback waits.
+        if (channels == lastInputs) return;
+        lastInputs = channels;
+        input.clear (dontSendNotification);
+        input.addItemList (channels, 1);
         if (! channels.isEmpty() && ! isPositiveAndBelow (engine.inputChannel(), channels.size()))
             engine.setInputChannel (0);
         input.setSelectedId (channels.isEmpty() ? 0 : engine.inputChannel() + 1, dontSendNotification);
@@ -491,7 +531,7 @@ private:
             refreshBank();
         }
         // Device changes can invalidate preloaded chains without a preset change.
-        if (wasReady != engine.ready (selected)) refreshBank();
+        if (bankNeedsRefresh()) refreshBank();
         current.setText (lastSlot >= 0 ? pc (lastSlot) + "   " + engine.presetName (lastSlot)
                                        : "Live VST Host", dontSendNotification);
         const auto hz = engine.sampleRate();
@@ -527,7 +567,8 @@ private:
     StringArray lastInputs;
     int selected = 0, lastSlot = -2, messageTicks = 0;
     unsigned tick = 0;
-    bool hover = false, wasReady = false;
+    bool hover = false;
+    std::array<bool, 8> bankReady{};
     std::unique_ptr<FileChooser> chooser;
     SafePointer<DialogWindow> dialog;
 };

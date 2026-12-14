@@ -94,8 +94,9 @@ struct Editor final : DocumentWindow {
 };
 void publishPeak(std::atomic<float>& peak, float value) {
     float old = peak.load(std::memory_order_relaxed);
-    // Only the audio thread raises the peak; the meter consumes via exchange.
-    if (value > old) peak.store(value, std::memory_order_relaxed);
+    // The meter may reset between our read and update. In particular, even
+    // when old >= value, verify old before deciding to discard this window.
+    while (!peak.compare_exchange_weak(old, std::max(old,value), std::memory_order_relaxed)) {}
 }
 } // namespace
 
@@ -115,7 +116,8 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
     live::Mailbox<Chain> pending;
     std::atomic<int> program{-1}, guitar{0}, block{512}, ioLatency{0};
     std::atomic<double> rate{48000};
-    std::atomic<bool> mute{true}, changed{false}, online{false};
+    std::atomic<bool> changed{false};
+    live::OutputGate gate;
     std::atomic<float> inPeak{0}, outPeak{0};
     // Device callback only.
     Chain* current = nullptr;
@@ -206,22 +208,20 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
         if (m.isProgramChange()) program.store(m.getProgramChangeNumber());
     }
     void audioDeviceAboutToStart(AudioIODevice* d) override {
-        mute.store(true);
+        gate.stopped();
         rate.store(d->getCurrentSampleRate());
         block.store(std::max(1,d->getCurrentBufferSizeSamples()));
         ioLatency.store(std::max(0,d->getInputLatencyInSamples())+std::max(0,d->getOutputLatencyInSamples()));
         a.setSize(2,block.load());
         b.setSize(2,block.load());
         changed.store(true);
-        online.store(true);
+        gate.started();
     }
     void audioDeviceError(const String&) override {
-        online.store(false);
-        mute.store(true);
+        gate.stopped();
     }
     void audioDeviceStopped() override {
-        online.store(false);
-        mute.store(true);
+        gate.stopped();
         ioLatency.store(0);
         if (incoming) {
             current->pins.fetch_sub(1);
@@ -234,7 +234,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
         int channel = guitar.load();
         auto* source = channel >= 0 && channel < ni ? input[channel] : nullptr;
         float inMax = 0.f, outMax = 0.f;
-        if (!online.load() || a.getNumSamples()==0) {
+        if (!live::OutputGate::isOnline(gate.snapshot()) || a.getNumSamples()==0) {
             for (int c=0; c<no; ++c) if (output[c]) FloatVectorOperations::clear(output[c],count);
             return;
         }
@@ -242,11 +242,11 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
             int n = std::min(count-offset,a.getNumSamples());
             if (!incoming) {
                 if (auto* p = pending.take()) {
-                    if (!fresh(current)) {
+                    if (p == current || !fresh(p)) {
+                        p->pins.fetch_sub(1);
+                    } else if (!fresh(current)) {
                         if (current) current->pins.fetch_sub(1);
                         current = p;
-                    } else if (p == current || !fresh(p)) {
-                        p->pins.fetch_sub(1);
                     } else {
                         incoming = p;
                         envelope.begin(incoming->latency(),rate.load());
@@ -254,22 +254,27 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
                 }
             }
             if (source) {
-                for (int i=0; i<n; ++i) inMax = std::max(inMax,std::abs(source[offset+i]));
-                for (int c=0; c<2; ++c) a.copyFrom(c,0,source+offset,n);
+                auto* left = a.getWritePointer(0);
+                auto* right = a.getWritePointer(1);
+                for (int i=0; i<n; ++i) {
+                    const float sample = live::finiteOrZero(source[offset+i]);
+                    inMax = std::max(inMax,std::abs(sample));
+                    left[i] = right[i] = sample;
+                }
             } else a.clear();
             if (incoming) for (int c=0; c<2; ++c) b.copyFrom(c,0,a,c,0,n);
             if (fresh(current)) current->render(a,n);
             else a.clear();
             if (incoming) incoming->render(b,n);
-            const bool silent = mute.load() || !source;
+            const bool silent = !source || !live::OutputGate::isEnabled(gate.snapshot());
             for (int i=0; i<n; ++i) {
                 float gain = incoming ? envelope.next() : 0.f;
                 for (int c=0; c<no; ++c) {
                     if (!output[c]) continue;
                     float v = 0.f;
                     if (!silent && c<2) {
-                        v = a.getSample(c,i);
-                        if (incoming) v = (1.f-gain)*v + gain*b.getSample(c,i);
+                        v = live::finiteOrZero(a.getSample(c,i));
+                        if (incoming) v = (1.f-gain)*v + gain*live::finiteOrZero(b.getSample(c,i));
                         outMax = std::max(outMax,std::abs(v));
                     }
                     output[c][offset+i] = live::safeOutput(v);
@@ -300,12 +305,16 @@ String LiveEngine::start() {
     h.started = true;
     return err;
 }
-void LiveEngine::setMuted(bool v) { impl->mute.store(v || !impl->online.load()); }
-bool LiveEngine::muted() const { return impl->mute.load(); }
+void LiveEngine::setMuted(bool v) {
+    if (v) { impl->gate.mute(); return; }
+    const auto state = impl->gate.snapshot();
+    if (impl->fresh(impl->working)) impl->gate.enable(state);
+}
+bool LiveEngine::muted() const { return !live::OutputGate::isEnabled(impl->gate.snapshot()); }
 void LiveEngine::setInputChannel(int index) { impl->guitar.store(std::max(0,index)); }
 int LiveEngine::inputChannel() const { return impl->guitar.load(); }
 int LiveEngine::blockSize() const { return impl->block.load(); }
-double LiveEngine::sampleRate() const { return impl->online.load() ? impl->rate.load() : 0.0; }
+double LiveEngine::sampleRate() const { return live::OutputGate::isOnline(impl->gate.snapshot()) ? impl->rate.load() : 0.0; }
 int LiveEngine::deviceLatency() const { return impl->ioLatency.load(); }
 int LiveEngine::pluginLatency() const { return impl->working->latency(); }
 float LiveEngine::inputPeak() const { return impl->inPeak.exchange(0.f); }
@@ -455,7 +464,7 @@ int LiveEngine::runOfflineTest() {
     };
     engine.setMuted(false);
     if (!engine.muted() || !process(0.f)) return 2;
-    h.online.store(true);
+    h.gate.started();
     h.a.setSize(2,64);
     h.b.setSize(2,64);
     if (!process(0.f) || engine.inputPeak()!=.25f || engine.peak()!=0.f) return 3;
@@ -495,6 +504,19 @@ int LiveEngine::runOfflineTest() {
     h.audioDeviceError("test");
     if (!process(0.f) || !engine.muted() || engine.sampleRate()!=0.0) return 14;
     h.audioDeviceStopped();
+
+    // Restart at a new rate with a pending chain prepared for the old one.
+    pc(127);
+    h.rate.store(44100);
+    h.block.store(64);
+    h.gate.started();
+    engine.setMuted(false);
+    if (!engine.muted() || !process(0.f) || h.current == h.slots[127]) return 15;
+    h.changed.store(true);
+    h.timerCallback();
+    engine.setMuted(false);
+    if (engine.muted() || !process(.25f) || !h.fresh(h.current) || engine.ready(127)) return 16;
+    h.audioDeviceStopped();
     return 0;
 }
 
@@ -506,7 +528,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     auto& h = *host.impl;
     h.testFile = temp.getFile();
     h.block.store(128);
-    h.online.store(true);
+    h.gate.started();
     h.a.setSize(2,128);
     h.b.setSize(2,128);
     if (host.addPlugin(trustedPlugin).isNotEmpty() || host.plugins().size()!=1) return 21;

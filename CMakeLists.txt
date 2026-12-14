@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LiveVstHost VERSION 0.1.0 LANGUAGES C CXX)
+project(LiveVstHost VERSION 0.1.1 LANGUAGES C CXX)
 include(CTest)
 set(LIVEHOST_TEST_PLUGIN "" CACHE FILEPATH "Trusted local VST3 for optional integration test")
 option(LIVEHOST_ASIO "Build ASIO support (see third-party licence terms)" ON)
@@ -16,6 +16,7 @@ juce_add_gui_app(LiveVstHost PRODUCT_NAME "Live VST Host" COMPANY_NAME "lucuha")
 target_sources(LiveVstHost PRIVATE src/Main.cpp src/MainComponent.cpp src/Engine.cpp)
 target_compile_features(LiveVstHost PRIVATE cxx_std_20)
 target_compile_definitions(LiveVstHost PRIVATE
+  JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}"
   JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_VST=0
   JUCE_WASAPI=1 JUCE_ASIO=$<BOOL:${LIVEHOST_ASIO}>
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)

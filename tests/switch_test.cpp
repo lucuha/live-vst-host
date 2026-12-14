@@ -24,6 +24,21 @@ int main() {
             check(n==std::lround(rate*.012) && previous==1.f && e.next()==1.f);
         }
     }
+    live::OutputGate gate;
+    check(!gate.enable(gate.snapshot()));
+    gate.started();
+    const auto firstStart = gate.snapshot();
+    check(live::OutputGate::isOnline(firstStart) && !live::OutputGate::isEnabled(firstStart));
+    check(gate.enable(firstStart) && live::OutputGate::isEnabled(gate.snapshot()));
+    gate.mute();
+    check(!gate.enable(firstStart) && !live::OutputGate::isEnabled(gate.snapshot()));
+    const auto stale = gate.snapshot();
+    gate.stopped();
+    gate.started();
+    check(!gate.enable(stale) && !live::OutputGate::isEnabled(gate.snapshot()));
+    check(gate.enable(gate.snapshot()) && live::OutputGate::isEnabled(gate.snapshot()));
+    gate.stopped();
+    check(!gate.enable(gate.snapshot()) && !live::OutputGate::isEnabled(gate.snapshot()));
     struct Node { std::atomic<int> pins{0}; };
     Node a,b;
     live::Mailbox<Node> mailbox;

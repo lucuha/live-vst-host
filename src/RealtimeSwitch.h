@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace live {
 // The control thread pins targets before publishing; ownership of a pin
@@ -18,6 +19,32 @@ public:
         if (auto* old = value.exchange(p)) old->pins.fetch_sub(1);
     }
     T* take() noexcept { return value.exchange(nullptr); }
+};
+
+// A restart or device error invalidates any enable request already in flight.
+class OutputGate {
+    static constexpr std::uint32_t onlineBit = 1, enabledBit = 2, epoch = 4;
+    std::atomic<std::uint32_t> state{0};
+    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+
+    void transition(bool available) noexcept {
+        auto old = state.load();
+        const auto bits = available ? onlineBit : 0u;
+        while (!state.compare_exchange_weak(old, ((old & ~3u) + epoch) | bits)) {}
+    }
+public:
+    void started() noexcept { transition(true); }
+    void stopped() noexcept { transition(false); }
+    std::uint32_t snapshot() const noexcept { return state.load(); }
+    static bool isOnline(std::uint32_t s) noexcept { return (s & onlineBit) != 0; }
+    static bool isEnabled(std::uint32_t s) noexcept { return (s & (onlineBit | enabledBit)) == (onlineBit | enabledBit); }
+    void mute() noexcept {
+        auto old = state.load();
+        while (!state.compare_exchange_weak(old, ((old & ~3u) + epoch) | (old & onlineBit))) {}
+    }
+    bool enable(std::uint32_t expected) noexcept {
+        return isOnline(expected) && state.compare_exchange_strong(expected, expected | enabledBit);
+    }
 };
 
 // A short linear fade preserves unity for correlated signals. The current
@@ -37,8 +64,10 @@ public:
     }
     bool finished() const noexcept { return wait == 0 && pos == length; }
 };
+inline float finiteOrZero(float sample) noexcept {
+    return std::isfinite(sample) ? sample : 0.f;
+}
 inline float safeOutput(float sample) noexcept {
-    if (!std::isfinite(sample)) return 0.f;
-    return std::clamp(sample, -1.f, 1.f);
+    return std::clamp(finiteOrZero(sample), -1.f, 1.f);
 }
 } // namespace live
