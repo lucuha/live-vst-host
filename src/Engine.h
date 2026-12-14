@@ -19,6 +19,8 @@ public:
     juce::String start();
     void setMuted(bool);
     bool muted() const;
+    bool autoResume() const;
+    juce::String setAutoResume(bool);
     void setInputChannel(int index);
     int inputChannel() const;
     juce::String addPlugin(const juce::File&);
@@ -27,6 +29,8 @@ public:
     juce::String openEditor(int index);
     juce::String setBypass(int index, bool);
     juce::String savePreset(int slot, const juce::String& name);
+    juce::String exportPreset(int slot, const juce::File& destination, bool overwrite = false) const;
+    juce::String importPreset(int slot, const juce::File& source, bool overwrite = false);
     juce::String preload(int slot);
     bool ready(int slot) const;
     juce::String recall(int slot);

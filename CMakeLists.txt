@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LiveVstHost VERSION 0.1.1 LANGUAGES C CXX)
+project(LiveVstHost VERSION 0.2.0 LANGUAGES C CXX)
 include(CTest)
 set(LIVEHOST_TEST_PLUGIN "" CACHE FILEPATH "Trusted local VST3 for optional integration test")
 option(LIVEHOST_ASIO "Build ASIO support (see third-party licence terms)" ON)

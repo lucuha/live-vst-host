@@ -126,6 +126,13 @@ public:
         board.addAndMakeVisible (outMeter);
         board.addAndMakeVisible (preset);
         board.addAndMakeVisible (showLatency);
+        board.addAndMakeVisible (autoResume);
+        autoResume.onClick = [this] {
+            const auto error = engine.setAutoResume (autoResume.getToggleState());
+            autoResume.setToggleState (engine.autoResume(), dontSendNotification);
+            report (error, engine.autoResume() ? "Auto-resume: same device and channels only, even after long outages. Esc cancels."
+                                               : "Device interruption: enable output manually.");
+        };
         board.addAndMakeVisible (instant);
         viewport.setViewedComponent (&rack, false);
         viewport.setScrollBarsShown (true, false);
@@ -151,6 +158,10 @@ public:
                 if (instant.getToggleState() && engine.ready (selected)) recall();
             };
         }
+        board.addAndMakeVisible (importButton);
+        board.addAndMakeVisible (exportButton);
+        importButton.onClick = [this] { transferPreset (true); };
+        exportButton.onClick = [this] { transferPreset (false); };
         save.onClick = [this] { saveSelected(); };
         load.onClick = [this] { recall(); };
         prepare.onClick = [this]
@@ -180,6 +191,13 @@ public:
     bool smokeCheck()
     {
         if (! engine.muted() || previous.isEnabled() || ! next.isEnabled()) return false;
+        if (autoResume.getToggleState() || engine.autoResume()) return false;
+        autoResume.setToggleState (true, dontSendNotification);
+        autoResume.onClick();
+        if (! engine.autoResume() || ! engine.muted()) return false;
+        autoResume.setToggleState (false, dontSendNotification);
+        autoResume.onClick();
+        if (engine.autoResume()) return false;
         next.onClick();
         if (selected != 8 || ! previous.isEnabled()) return false;
         select (127);
@@ -211,6 +229,7 @@ public:
     void start()
     {
         report (engine.start(), "Start with low monitor volume. Choose Audio + MIDI, then unmute.");
+        autoResume.setToggleState (engine.autoResume(), dontSendNotification);
         timerCallback();
         startTimerHz (25);
     }
@@ -241,7 +260,8 @@ public:
         statusLine.setBounds (area.removeFromBottom (34));
         auto stats = area.removeFromBottom (34);
         instant.setBounds (stats.removeFromLeft (262));
-        showLatency.setBounds (stats.removeFromLeft (125));
+        showLatency.setBounds (stats.removeFromLeft (96));
+        autoResume.setBounds (stats.removeFromLeft (162));
         latency.setBounds (stats);
         auto left = area.removeFromLeft (262);
         area.removeFromLeft (22);
@@ -249,6 +269,9 @@ public:
         previous.setBounds (bar.removeFromLeft (45).reduced (2));
         next.setBounds (bar.removeFromRight (45).reduced (2));
         bankTitle.setBounds (bar);
+        auto transfer = left.removeFromBottom (34);
+        importButton.setBounds (transfer.removeFromLeft (131).reduced (2));
+        exportButton.setBounds (transfer.reduced (2));
         auto actions = left.removeFromBottom (42);
         save.setBounds (actions.removeFromRight (74).reduced (2));
         load.setBounds (actions.removeFromRight (89).reduced (2));
@@ -401,9 +424,50 @@ private:
                    slot == engine.activeSlot() || slot == selected ? ink : ready ? paper : dim);
         }
         const bool exists = engine.presetName (selected).isNotEmpty();
+        exportButton.setEnabled (exists);
         load.setEnabled (exists);
         prepare.setEnabled (exists && ! engine.ready (selected));
         slotTitle.setText ("Save to " + pc (selected), dontSendNotification);
+    }
+
+    void transferPreset (bool importing)
+    {
+        const int target = selected;
+        auto base = File::getSpecialLocation (File::userDocumentsDirectory);
+        if (! importing) base = base.getChildFile ("LivePreset-" + String (target) + ".xml");
+        chooser = std::make_unique<FileChooser> (
+            (importing ? "Import trusted preset to " : "Export saved preset from ") + pc (target), base, "*.xml");
+        chooser->launchAsync ((importing ? FileBrowserComponent::openMode : FileBrowserComponent::saveMode)
+                              | FileBrowserComponent::canSelectFiles,
+            [safe = SafePointer<LivePanel> (this), target, importing] (const FileChooser& picker)
+            {
+                if (! safe || picker.getResult() == File()) return;
+                auto file = picker.getResult();
+                if (! importing && ! file.hasFileExtension ("xml")) file = file.withFileExtension ("xml");
+                const bool overwrite = importing || file.exists();
+                auto finish = [safe, target, file, importing, overwrite] (int ok)
+                {
+                    if (! safe || ! ok) return;
+                    if (! importing)
+                    {
+                        safe->report (safe->engine.exportPreset (target, file, overwrite),
+                                      "Exported " + pc (target) + ". XML only; same VST3 paths required.");
+                        return;
+                    }
+                    if (safe->report (safe->engine.importPreset (target, file, overwrite),
+                                      "Imported " + pc (target) + ". Use Recall to activate."))
+                        safe->select (target);
+                };
+                if (! overwrite) { finish (1); return; }
+                AlertWindow::showOkCancelBox (MessageBoxIconType::WarningIcon,
+                    importing ? "Import to " + pc (target) + "?" : String ("Replace existing file?"),
+                    importing ? "Replace any saved preset in " + pc (target)
+                              + " with " + file.getFileName()
+                              + "? Only import trusted XML. This loads native VST3s from the original paths."
+                              : file.getFullPathName(),
+                    importing ? "Import" : "Overwrite", "Cancel", safe.getComponent(),
+                    ModalCallbackFunction::create (finish));
+            });
     }
 
     void saveSelected()
@@ -560,6 +624,7 @@ private:
     Meter inMeter { "IN" }, outMeter { "OUT" };
     TextButton previous { "<" }, next { ">" }, settings { "Audio + MIDI" }, mute,
                add { "+  Add VST3" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };
+    ToggleButton autoResume { "Auto-resume" };
     ToggleButton showLatency { "Latency" }, instant { "One-click recall (ready slots)" };
     ComboBox input;
     TextEditor preset;
@@ -569,6 +634,7 @@ private:
     unsigned tick = 0;
     bool hover = false;
     std::array<bool, 8> bankReady{};
+    TextButton importButton { "Import XML" }, exportButton { "Export XML" };
     std::unique_ptr<FileChooser> chooser;
     SafePointer<DialogWindow> dialog;
 };

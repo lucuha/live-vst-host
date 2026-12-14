@@ -27,14 +27,21 @@ class OutputGate {
     std::atomic<std::uint32_t> state{0};
     static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 
-    void transition(bool available) noexcept {
+public:
+    struct Transition { std::uint32_t before, after; };
+private:
+    Transition transition(bool available) noexcept {
         auto old = state.load();
         const auto bits = available ? onlineBit : 0u;
-        while (!state.compare_exchange_weak(old, ((old & ~3u) + epoch) | bits)) {}
+        for (;;) {
+            const auto next = ((old & ~3u) + epoch) | bits;
+            if (state.compare_exchange_weak(old, next)) return {old, next};
+        }
     }
 public:
-    void started() noexcept { transition(true); }
-    void stopped() noexcept { transition(false); }
+    Transition started() noexcept { return transition(true); }
+    Transition stopped() noexcept { return transition(false); }
+    void cancelRecovery() noexcept { state.fetch_add(epoch); }
     std::uint32_t snapshot() const noexcept { return state.load(); }
     static bool isOnline(std::uint32_t s) noexcept { return (s & onlineBit) != 0; }
     static bool isEnabled(std::uint32_t s) noexcept { return (s & (onlineBit | enabledBit)) == (onlineBit | enabledBit); }

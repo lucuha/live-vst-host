@@ -1,6 +1,12 @@
 #include "Engine.h"
 #include "RealtimeSwitch.h"
 #include <utility>
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
 
 using namespace juce;
 namespace {
@@ -9,6 +15,20 @@ bool valid(int slot) { return slot >= 0 && slot < slotCount; }
 File folder() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("LiveVstHost"); }
 File preset(int slot) { return folder().getChildFile("Presets").getChildFile("slot-" + String(slot) + ".xml"); }
 File deviceFile() { return folder().getChildFile("device.xml"); }
+
+File recoveryFile() { return folder().getChildFile("recovery.xml"); }
+
+struct Route {
+    String driver, device, input, output;
+    BigInteger inputs, outputs;
+    double rate;
+    int block;
+    bool known() const {
+        return driver.isNotEmpty() && device.isNotEmpty() && input.isNotEmpty() && output.isNotEmpty()
+            && !inputs.isZero() && !outputs.isZero() && rate>0 && block>0;
+    }
+    bool operator==(const Route&) const = default;
+};
 
 struct Effect {
     PluginDescription desc;
@@ -46,7 +66,8 @@ struct Chain {
         }
         return p;
     }
-    void render(AudioBuffer<float>& buffer, int frames) {
+    bool render(AudioBuffer<float>& buffer, int frames) {
+        bool ready = true;
         auto* left = buffer.getWritePointer(0);
         auto* right = buffer.getWritePointer(1);
         float* channels[] = {left,right};
@@ -54,7 +75,7 @@ struct Chain {
             if (n.effect.bypass) continue;
             auto& fx = *n.plugin;
             const int inputs = fx.getTotalNumInputChannels(), outputs = fx.getTotalNumOutputChannels();
-            if (inputs < 1 || inputs > 2 || outputs < 1 || outputs > 2 || fx.isSuspended()) continue;
+            if (inputs < 1 || inputs > 2 || outputs < 1 || outputs > 2 || fx.isSuspended()) { ready = false; continue; }
             if (inputs == 1) {
                 for (int j=0; j<frames; ++j) left[j] = .5f * (left[j] + right[j]);
                 FloatVectorOperations::clear(right,frames);
@@ -64,6 +85,7 @@ struct Chain {
             fx.processBlock(view,midi);
             if (outputs == 1) FloatVectorOperations::copy(right,left,frames);
         }
+        return ready;
     }
 };
 
@@ -118,8 +140,12 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
     std::atomic<double> rate{48000};
     std::atomic<bool> changed{false};
     live::OutputGate gate;
+    std::atomic<bool> autoResume{false};
     std::atomic<float> inPeak{0}, outPeak{0};
-    // Device callback only.
+    // Device callback only. The manager serialises start/stop/error and I/O.
+    Route route{};
+    std::uint32_t recoveryToken{};
+    int savedInput{}, inputCount{}, outputCount{};
     Chain* current = nullptr;
     Chain* incoming = nullptr;
     AudioBuffer<float> a,b;
@@ -176,6 +202,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
         return pool.back().get();
     }
     void select(Chain* target, int slot) {
+        gate.cancelRecovery();
         editor.reset();
         working = target;
         selected = slot;
@@ -207,21 +234,45 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
     void handleIncomingMidiMessage(MidiInput*,const MidiMessage& m) override {
         if (m.isProgramChange()) program.store(m.getProgramChangeNumber());
     }
-    void audioDeviceAboutToStart(AudioIODevice* d) override {
-        gate.stopped();
-        rate.store(d->getCurrentSampleRate());
-        block.store(std::max(1,d->getCurrentBufferSizeSamples()));
-        ioLatency.store(std::max(0,d->getInputLatencyInSamples())+std::max(0,d->getOutputLatencyInSamples()));
+    void interruptDevice() {
+        const auto change = gate.stopped();
+        // Keep the original entitlement through repeated error/stop notifications.
+        if (live::OutputGate::isEnabled(change.before) && autoResume.load() && current && !incoming) {
+            savedInput = guitar.load();
+            recoveryToken = change.after;
+        } else if (recoveryToken && recoveryToken == change.before && !live::OutputGate::isOnline(change.before)) {
+            recoveryToken = change.after;
+        } else recoveryToken = 0;
+    }
+    void beginRoute(Route next, int latency) {
+        const auto stop = gate.stopped();
+        const bool eligible = recoveryToken && recoveryToken == stop.before
+                           && !live::OutputGate::isOnline(stop.before)
+                           && next.known() && route == next;
+        route = std::move(next);
+        inputCount = route.inputs.countNumberOfSetBits();
+        outputCount = route.outputs.countNumberOfSetBits();
+        rate.store(route.rate);
+        block.store(std::max(1,route.block));
+        ioLatency.store(latency);
         a.setSize(2,block.load());
         b.setSize(2,block.load());
         changed.store(true);
-        gate.started();
+        const auto start = gate.started();
+        recoveryToken = eligible && start.before == stop.after ? start.after : 0;
+    }
+    void audioDeviceAboutToStart(AudioIODevice* d) override {
+        const auto setup = manager.getAudioDeviceSetup();
+        beginRoute({d->getTypeName(), d->getName(), setup.inputDeviceName, setup.outputDeviceName,
+                    d->getActiveInputChannels(), d->getActiveOutputChannels(),
+                    d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples()},
+                   std::max(0,d->getInputLatencyInSamples()) + std::max(0,d->getOutputLatencyInSamples()));
     }
     void audioDeviceError(const String&) override {
-        gate.stopped();
+        interruptDevice();
     }
     void audioDeviceStopped() override {
-        gate.stopped();
+        interruptDevice();
         ioLatency.store(0);
         if (incoming) {
             current->pins.fetch_sub(1);
@@ -263,9 +314,18 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
                 }
             } else a.clear();
             if (incoming) for (int c=0; c<2; ++c) b.copyFrom(c,0,a,c,0,n);
-            if (fresh(current)) current->render(a,n);
-            else a.clear();
+            const bool prepared = fresh(current);
+            const bool rendered = prepared && current->render(a,n);
+            if (!prepared) a.clear();
             if (incoming) incoming->render(b,n);
+            // A stale token cannot undo an Esc/mute between checking and enabling.
+            if (recoveryToken) {
+                const auto token = std::exchange(recoveryToken, 0u);
+                if (autoResume.load() && rendered && !incoming && source && channel == savedInput
+                    && ni == inputCount && no == outputCount && no > 0 && output[0]
+                    && (no == 1 || output[1]))
+                    gate.enable(token);
+            }
             const bool silent = !source || !live::OutputGate::isEnabled(gate.snapshot());
             for (int i=0; i<n; ++i) {
                 float gain = incoming ? envelope.next() : 0.f;
@@ -297,6 +357,8 @@ AudioDeviceManager& LiveEngine::deviceManager() { return impl->manager; }
 String LiveEngine::start() {
     auto& h = *impl;
     if (h.started) return {};
+    if (auto xml = parseXML(recoveryFile()); xml && xml->hasTagName("RECOVERY"))
+        h.autoResume.store(xml->getStringAttribute("enabled") == "1");
     auto saved = deviceFile().existsAsFile() ? parseXML(deviceFile()) : nullptr;
     auto err = h.manager.initialise(1,2,saved.get(),true);
     h.manager.addAudioCallback(&h);
@@ -311,7 +373,23 @@ void LiveEngine::setMuted(bool v) {
     if (impl->fresh(impl->working)) impl->gate.enable(state);
 }
 bool LiveEngine::muted() const { return !live::OutputGate::isEnabled(impl->gate.snapshot()); }
-void LiveEngine::setInputChannel(int index) { impl->guitar.store(std::max(0,index)); }
+bool LiveEngine::autoResume() const { return impl->autoResume.load(); }
+String LiveEngine::setAutoResume(bool enabled) {
+    impl->gate.cancelRecovery();
+    if (impl->started) {
+        XmlElement settings("RECOVERY");
+        settings.setAttribute("enabled",enabled ? 1 : 0);
+        if (folder().createDirectory().failed() || !settings.writeTo(recoveryFile())) {
+            impl->autoResume.store(false);
+            return "Could not save recovery settings. Auto-resume OFF for this session only.";
+        }
+    }
+    impl->autoResume.store(enabled);
+    return {};
+}
+void LiveEngine::setInputChannel(int index) {
+    if (impl->guitar.exchange(std::max(0,index)) != std::max(0,index)) impl->gate.cancelRecovery();
+}
 int LiveEngine::inputChannel() const { return impl->guitar.load(); }
 int LiveEngine::blockSize() const { return impl->block.load(); }
 double LiveEngine::sampleRate() const { return live::OutputGate::isOnline(impl->gate.snapshot()) ? impl->rate.load() : 0.0; }
@@ -403,23 +481,30 @@ String LiveEngine::savePreset(int slot,const String& name) {
     impl->selected = slot;
     return {};
 }
-String LiveEngine::preload(int slot) {
-    if (!valid(slot)) return "Invalid slot";
-    auto path = impl->pathFor(slot);
-    if (!path.existsAsFile()) return "Empty preset";
+namespace {
+// Read and validate the entire snapshot before instantiating native code.
+String readSnapshot(const File& path, Patch& patch, String& name, String& text, bool requirePlugin = true) {
+    if (!path.existsAsFile()) return "Preset file not found";
     if (path.getSize() > 64*1024*1024) return "Preset exceeds 64 MiB";
-    auto xml = parseXML(path);
-    if (!xml || !xml->hasTagName("LIVE_PRESET") || xml->getIntAttribute("version")!=1)
-        return "Invalid preset";
-    Patch patch;
+    text = path.loadFileAsString();
+    if (text.containsIgnoreCase("<!DOCTYPE") || text.containsIgnoreCase("<!ENTITY"))
+        return "Unsupported preset XML";
+    auto xml = parseXML(text);
+    if (!xml || !xml->hasTagName("LIVE_PRESET") || !xml->compareAttribute("version","1"))
+        return "Invalid preset or unsupported version";
+    name = xml->getStringAttribute("name").trim();
+    if (name.isEmpty() || name.length()>48) return "Invalid preset name";
     for (auto* child : xml->getChildIterator()) {
         Effect e;
         auto* desc = child->getFirstChildElement();
         if (patch.size()>=maxEffects || !child->hasTagName("effect") || !desc ||
+            child->getNumChildElements()!=1 || !child->hasAttribute("state") ||
+            !(child->compareAttribute("bypass","0") || child->compareAttribute("bypass","1")) ||
             !e.desc.loadFromXml(*desc) || e.desc.pluginFormatName!="VST3" || e.desc.isInstrument ||
             !File::isAbsolutePath(e.desc.fileOrIdentifier) ||
+            e.desc.fileOrIdentifier.startsWith("\\\\") || e.desc.fileOrIdentifier.startsWith("//") ||
             !File(e.desc.fileOrIdentifier).hasFileExtension("vst3") ||
-            !File(e.desc.fileOrIdentifier).exists()) return "Missing or invalid VST3 in preset";
+            (requirePlugin && !File(e.desc.fileOrIdentifier).exists())) return "Missing or invalid VST3 in preset";
         const auto state = child->getStringAttribute("state");
         if (state.getLargeIntValue() < 0 || state.getLargeIntValue() > state.length() ||
             !e.state.fromBase64Encoding(state) || e.state.toBase64Encoding()!=state)
@@ -427,11 +512,67 @@ String LiveEngine::preload(int slot) {
         e.bypass = child->getBoolAttribute("bypass");
         patch.push_back(std::move(e));
     }
+    return {};
+}
+bool writeSnapshot(const File& path, const String& text, bool overwrite) {
+    if (text.getNumBytesAsUTF8() > 64*1024*1024 || path.isDirectory()) return false;
+    if (path.getParentDirectory().createDirectory().failed()) return false;
+    TemporaryFile staging(path, TemporaryFile::useHiddenFile);
+    const auto& temporary = staging.getFile();
+    if (!temporary.appendData(text.toRawUTF8(),text.getNumBytesAsUTF8()) ||
+        temporary.getSize()!=static_cast<int64>(text.getNumBytesAsUTF8()) ||
+        temporary.loadFileAsString()!=text) return false;
+   #if JUCE_WINDOWS
+    // The destination may have appeared while we were staging the write.
+    // MoveFileEx without REPLACE_EXISTING fails atomically in that case.
+    if (!overwrite) return ::MoveFileExW(temporary.getFullPathName().toWideCharPointer(),
+                                         path.getFullPathName().toWideCharPointer(),0) != FALSE;
+   #else
+    if (!overwrite && path.exists()) return false;
+   #endif
+    return staging.overwriteTargetFileWithTemporary();
+}
+} // namespace
+
+String LiveEngine::exportPreset(int slot, const File& destination, bool overwrite) const {
+    if (!valid(slot)) return "Invalid slot";
+    if (!destination.hasFileExtension("xml") || destination.isAChildOf(folder()))
+        return "Choose an XML file outside the host settings folder";
+    Patch patch;
+    String name, text;
+    if (auto error = readSnapshot(impl->pathFor(slot),patch,name,text,false); error.isNotEmpty()) return error;
+    if (!writeSnapshot(destination,text,overwrite)) return "Cannot export file (exists or not writable)";
+    return {};
+}
+
+String LiveEngine::importPreset(int slot, const File& source, bool overwrite) {
+    if (!valid(slot)) return "Invalid slot";
+    const auto path = impl->pathFor(slot);
+    if (path.exists() && !overwrite) return "Confirm replacing the existing slot";
+    Patch patch;
+    String name, text;
+    if (auto error = readSnapshot(source,patch,name,text); error.isNotEmpty()) return error;
+    String error;
+    auto* loaded = impl->make(std::move(patch),error);
+    if (!loaded) return error;
+    if (!writeSnapshot(path,text,overwrite)) return "Cannot save imported preset";
+    // Never publish from import: a live chain keeps playing until explicit recall.
+    if (impl->selected == slot) impl->selected = -1;
+    impl->slots[slot] = loaded;
+    impl->names[slot] = name;
+    return {};
+}
+
+String LiveEngine::preload(int slot) {
+    if (!valid(slot)) return "Invalid slot";
+    Patch patch;
+    String name, text;
+    if (auto error = readSnapshot(impl->pathFor(slot),patch,name,text); error.isNotEmpty()) return error;
     String error;
     auto* loaded = impl->make(std::move(patch),error);
     if (!loaded) return error;
     impl->slots[slot] = loaded;
-    impl->names[slot] = xml->getStringAttribute("name");
+    impl->names[slot] = name;
     return {};
 }
 String LiveEngine::recall(int slot) {
@@ -517,6 +658,56 @@ int LiveEngine::runOfflineTest() {
     engine.setMuted(false);
     if (engine.muted() || !process(.25f) || !h.fresh(h.current) || engine.ready(127)) return 16;
     h.audioDeviceStopped();
+
+    Route route{"ASIO","Interface","Guitar","Monitor",BigInteger(3),BigInteger(3),44100,64};
+    h.beginRoute(route,0);
+    if (engine.autoResume() || !process(0.f)) return 41;
+    engine.setMuted(false);
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!process(0.f)) return 42;
+    engine.setAutoResume(true);
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!process(0.f)) return 43; // previously muted
+    engine.setMuted(false);
+    h.audioDeviceError("drop");
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!engine.muted() || !process(.25f) || engine.muted()) return 44;
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    engine.setMuted(true); // Esc between device restart and first render
+    if (!process(0.f)) return 45;
+    engine.setMuted(false);
+    h.audioDeviceStopped();
+    engine.setMuted(true); // Audio + MIDI during the interruption
+    h.beginRoute(route,0);
+    if (!process(0.f)) return 46;
+    engine.setMuted(false);
+    h.audioDeviceStopped();
+    for (int j=0;j<10000;++j) h.audioDeviceStopped(); // no clock or retry limit
+    h.beginRoute(route,0);
+    if (!process(.25f) || engine.muted()) return 47;
+    for (int i=0;i<8;++i) {
+        h.beginRoute(route,0);
+        engine.setMuted(false);
+        h.audioDeviceStopped();
+        auto different = route;
+        switch (i) {
+            case 0: different.driver.clear(); break;
+            case 1: different.input = "Other"; break;
+            case 2: different.output = "Other"; break;
+            case 3: different.device = "Other"; break;
+            case 4: different.inputs = BigInteger(5); break;
+            case 5: different.outputs = BigInteger(5); break;
+            case 6: different.rate = 48000; break;
+            case 7: different.block = 128; break;
+        }
+        h.beginRoute(different,0);
+        if (!process(0.f) || !engine.muted()) return 48+i;
+    }
+    h.audioDeviceStopped();
     return 0;
 }
 
@@ -551,8 +742,22 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     };
     if (!render()) return 22;
     if (host.savePreset(0,"Offline").isNotEmpty() || !host.ready(0)) return 23;
+    TemporaryFile backup(".xml"), invalid(".xml");
+    const auto saved = h.testFile.loadFileAsString();
+    const auto& file = backup.getFile();
+    if (host.exportPreset(0,file).isNotEmpty() || file.loadFileAsString()!=saved ||
+        host.exportPreset(0,file).isEmpty() || host.importPreset(0,file).isEmpty()) return 29;
+    auto* before = h.slots[0];
+    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"2\" name=\"bad\"/>") ||
+        host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
+        h.testFile.loadFileAsString()!=saved || host.activeSlot()!=0) return 30;
     if (host.preload(0).isNotEmpty() || host.presetName(0)!="Offline") return 24;
     if (host.removePlugin(0).isNotEmpty() || !host.plugins().empty() || !render()) return 25;
+    if (host.savePreset(0,"Dry").isNotEmpty()) return 31;
+    auto* playing = h.current;
+    if (host.importPreset(0,file,true).isNotEmpty() || !host.ready(0) ||
+        host.activeSlot()!=-1 || host.presetName(0)!="Offline" || h.testFile.loadFileAsString()!=saved ||
+        !host.plugins().empty() || !render() || h.current!=playing) return 32;
     h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,0));
     h.timerCallback();
     if (host.activeSlot()!=0 || host.plugins().size()!=1 || !render()) return 26;
