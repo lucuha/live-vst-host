@@ -63,6 +63,7 @@ struct Effect {
     std::vector<MidiBinding> bindings;
     int source = LiveEngine::previousEffect;
     LiveEngine::RouteMode mode = LiveEngine::RouteMode::stereo;
+    int returnLevel = 0; // Tenths of a dB, applied only to parallel returns.
 };
 using Patch = std::vector<Effect>;
 int routeSource(int index,int source) { return source==LiveEngine::previousEffect ? index-1 : source; }
@@ -88,6 +89,43 @@ struct Chain {
     AudioBuffer<float> single;
     std::vector<int> ends;
     bool parallel = false, compensate = false;
+    std::array<std::atomic<float>,maxEffects> returnTarget{};
+    std::array<SmoothedValue<float>,maxEffects> returnGain;
+    static_assert(std::atomic<float>::is_always_lock_free);
+    static float levelGain(int tenthsDb) {
+        return Decibels::decibelsToGain(float(tenthsDb)*.1f);
+    }
+    void initReturn(int index, int level) {
+        const auto i = size_t(index);
+        const auto g = levelGain(level);
+        returnTarget[i].store(g,std::memory_order_relaxed);
+        returnGain[i].reset(rate, .005);
+        returnGain[i].setCurrentAndTargetValue(g);
+    }
+    void mixReturns(AudioBuffer<float>& buffer,int frames) {
+        // Keep the existing average at 0 dB, and don't turn other routes up
+        // when one return is turned down.
+        const auto scale = 1.f/float(ends.size());
+        for (int c=0;c<2;++c) buffer.clear(c,0,frames);
+        for (int i : ends) {
+            auto& ramp = returnGain[size_t(i)];
+            ramp.setTargetValue(returnTarget[size_t(i)].load(std::memory_order_relaxed));
+            const auto& stage = stages[size_t(i)];
+            if (!ramp.isSmoothing()) {
+                for (int c=0;c<2;++c) buffer.addFrom(c,0,stage,c,0,frames,ramp.getCurrentValue()*scale);
+                continue;
+            }
+            auto* left = buffer.getWritePointer(0);
+            auto* right = buffer.getWritePointer(1);
+            const auto* inLeft = stage.getReadPointer(0);
+            const auto* inRight = stage.getReadPointer(1);
+            for (int j=0;j<frames;++j) {
+                const auto gain = ramp.getNextValue()*scale;
+                left[j] += inLeft[j]*gain;
+                right[j] += inRight[j]*gain;
+            }
+        }
+    }
     std::array<int,maxEffects> preparedLatency{};
     std::array<live::DelayLine,maxEffects> drySide;
     std::array<std::array<live::DelayLine,2>,maxEffects> returns;
@@ -155,7 +193,7 @@ struct Chain {
         // VST3 getState is a UI-thread call. Only explicit edits and saves
         // snapshot a live processor; MIDI recall never serialises a plug-in.
         for (auto& n : nodes) {
-            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings, n.effect.source, n.effect.mode});
+            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings, n.effect.source, n.effect.mode, n.effect.returnLevel});
             for (auto& binding : p.back().bindings)
                 if (auto* param = hosted(*n.plugin,binding.id))
                     binding.savedValue = jlimit(0.f,1.f,live::finiteOrZero(param->getValue()));
@@ -184,7 +222,10 @@ struct Chain {
         stages.resize(nodes.size());
         for (int i=0; i<int(nodes.size()); ++i) {
             stages[size_t(i)].setSize(2,block);
-            if (!feeds[size_t(i)]) ends.push_back(i);
+            if (!feeds[size_t(i)]) {
+                ends.push_back(i);
+                initReturn(i,nodes[size_t(i)].effect.returnLevel);
+            }
         }
     }
     bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames) {
@@ -237,14 +278,9 @@ struct Chain {
         if (ends.size()==1) {
             for (int c=0;c<2;++c) buffer.copyFrom(c,0,stages[size_t(ends.front())],c,0,frames);
         } else {
-            // Equal-gain average keeps duplicated unity paths at unity instead of adding +6 dB.
-            const auto gain = 1.f/float(ends.size());
             if (align) for (int i : ends) for (int c=0;c<2;++c)
                 returns[size_t(i)][size_t(c)].process(stages[size_t(i)].getWritePointer(c),frames);
-            for (int c=0;c<2;++c) {
-                buffer.clear(c,0,frames);
-                for (int i : ends) buffer.addFrom(c,0,stages[size_t(i)],c,0,frames,gain);
-            }
+            mixReturns(buffer,frames);
         }
         return ready;
     }
@@ -734,8 +770,13 @@ String LiveEngine::presetName(int slot) const { return valid(slot) ? impl->names
 bool LiveEngine::ready(int slot) const { return valid(slot) && impl->fresh(impl->slots[slot]); }
 std::vector<LiveEngine::PluginInfo> LiveEngine::plugins() const {
     std::vector<PluginInfo> list;
-    for (auto& n : impl->working->nodes)
-        list.push_back({n.effect.desc.name,n.effect.bypass,n.plugin->getLatencySamples(),n.effect.source,n.effect.mode});
+    const auto& chain = *impl->working;
+    for (size_t i=0;i<chain.nodes.size();++i) {
+        const auto& n = chain.nodes[i];
+        const auto enabled = chain.ends.size()>1 && std::find(chain.ends.begin(),chain.ends.end(),int(i))!=chain.ends.end();
+        list.push_back({n.effect.desc.name,n.effect.bypass,n.plugin->getLatencySamples(),
+                        n.effect.source,n.effect.mode,enabled,n.effect.returnLevel});
+    }
     return list;
 }
 
@@ -784,6 +825,20 @@ String LiveEngine::setSend(int source,int destination,bool enabled) {
     if (!enabled && routeSource(destination,target.source)!=source) return {};
     return setRouting(destination, enabled ? source : hostInput,target.mode);
 }
+String LiveEngine::setReturnLevel(int effect,int tenthsDb) {
+    auto& chain = *impl->working;
+    if (tenthsDb<minReturnLevel || tenthsDb>maxReturnLevel)
+        return "Return level out of range";
+    if (chain.ends.size()<2 || std::find(chain.ends.begin(),chain.ends.end(),effect)==chain.ends.end())
+        return "Select the end of a parallel path";
+    const auto i = size_t(effect);
+    if (chain.nodes[i].effect.returnLevel==tenthsDb) return {};
+    if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
+    chain.nodes[i].effect.returnLevel = tenthsDb;
+    chain.returnTarget[i].store(Chain::levelGain(tenthsDb),std::memory_order_relaxed);
+    return {};
+}
+
 String LiveEngine::setBypass(int i, bool v) {
     auto patch = impl->working->snapshot();
     if (i<0 || i>=int(patch.size())) return "Select an effect";
@@ -903,17 +958,19 @@ String LiveEngine::savePreset(int slot,const String& name) {
         return fx.source!=previousEffect || fx.mode!=RouteMode::stereo;
     });
     const bool compensate = impl->working->compensate;
-    xml.setAttribute("version",compensate ? 3 : routed ? 2 : 1);
+    const bool levels = std::any_of(patch.begin(),patch.end(),[](const auto& fx) { return fx.returnLevel!=0; });
+    xml.setAttribute("version",levels ? 4 : compensate ? 3 : routed ? 2 : 1);
     if (compensate) xml.setAttribute("pdc",1);
     xml.setAttribute("name",title);
     for (auto& e : patch) {
         auto* element = xml.createNewChildElement("effect");
         element->setAttribute("bypass",e.bypass);
         element->setAttribute("state",e.state.toBase64Encoding());
-        if (routed || compensate) {
+        if (routed || compensate || levels) {
             element->setAttribute("source",e.source);
             element->setAttribute("route",int(e.mode));
         }
+        if (e.returnLevel!=0) element->setAttribute("returnDb10",e.returnLevel);
         element->addChildElement(e.desc.createXml().release());
         for (auto& b : e.bindings) {
             auto* map = element->createNewChildElement("midi");
@@ -945,10 +1002,12 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
     if (text.containsIgnoreCase("<!DOCTYPE") || text.containsIgnoreCase("<!ENTITY"))
         return "Unsupported preset XML";
     auto xml = parseXML(text);
-    if (!xml || !xml->hasTagName("LIVE_PRESET") || (!xml->compareAttribute("version","1") && !xml->compareAttribute("version","2") && !xml->compareAttribute("version","3")))
+    if (!xml || !xml->hasTagName("LIVE_PRESET") || (!xml->compareAttribute("version","1") && !xml->compareAttribute("version","2") && !xml->compareAttribute("version","3") && !xml->compareAttribute("version","4")))
         return "Invalid preset or unsupported version";
-    const bool pdc = xml->compareAttribute("version","3");
-    if (pdc ? !xml->compareAttribute("pdc","1") : xml->hasAttribute("pdc")) return "Invalid PDC setting";
+    const bool levels = xml->compareAttribute("version","4");
+    const bool pdc = xml->compareAttribute("version","3") || (levels && xml->compareAttribute("pdc","1"));
+    if ((pdc && !xml->compareAttribute("pdc","1")) || (!pdc && xml->hasAttribute("pdc")))
+        return "Invalid PDC setting";
     if (compensation) *compensation = pdc;
     name = xml->getStringAttribute("name").trim();
     if (name.isEmpty() || name.length()>48) return "Invalid preset name";
@@ -963,7 +1022,7 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
             e.desc.fileOrIdentifier.startsWith("\\\\") || e.desc.fileOrIdentifier.startsWith("//") ||
             !File(e.desc.fileOrIdentifier).hasFileExtension("vst3") ||
             (requirePlugin && !File(e.desc.fileOrIdentifier).exists())) return "Missing or invalid VST3 in preset";
-        if (pdc || xml->compareAttribute("version","2")) {
+        if (pdc || levels || xml->compareAttribute("version","2")) {
             const auto source = child->getStringAttribute("source");
             const auto route = child->getStringAttribute("route");
             if (!decimal(source,LiveEngine::previousEffect,int(patch.size())-1) || !decimal(route,0,3))
@@ -971,6 +1030,12 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
             e.source = source.getIntValue();
             e.mode = static_cast<LiveEngine::RouteMode>(route.getIntValue());
         } else if (child->hasAttribute("source") || child->hasAttribute("route")) return "Invalid preset routing version";
+        if (child->hasAttribute("returnDb10")) {
+            const auto level = child->getStringAttribute("returnDb10");
+            if (!levels || !decimal(level,LiveEngine::minReturnLevel,LiveEngine::maxReturnLevel))
+                return "Invalid return level";
+            e.returnLevel = level.getIntValue();
+        }
         const auto state = child->getStringAttribute("state");
         if (state.getLargeIntValue() < 0 || state.getLargeIntValue() > state.length() ||
             !e.state.fromBase64Encoding(state) || e.state.toBase64Encoding()!=state)
@@ -1068,6 +1133,31 @@ String LiveEngine::recall(int slot) {
 // Exercises the real device callback without opening a driver, instantiating
 // third-party plug-ins, showing an editor, or changing any saved settings.
 int LiveEngine::runOfflineTest() {
+    {
+        Chain chain;
+        chain.rate = 48000;
+        chain.ends = {0,1};
+        chain.stages.resize(2);
+        for (auto& stage : chain.stages) {
+            stage.setSize(2,64);
+            for (int i=0;i<64;++i) {
+                stage.setSample(0,i,.5f);
+                stage.setSample(1,i,-.25f);
+            }
+        }
+        AudioBuffer<float> result(2,64);
+        chain.initReturn(0,0);
+        chain.initReturn(1,0);
+        chain.mixReturns(result,64);
+        if (result.getSample(0,0)!=.5f || result.getSample(1,0)!=-.25f) return 92;
+        chain.returnTarget[1].store(Chain::levelGain(-60));
+        chain.mixReturns(result,64);
+        if (!(result.getSample(0,0)<.5f && result.getSample(0,0)>result.getSample(0,63))) return 93;
+        for (int i=0;i<3;++i) chain.mixReturns(result,64);
+        const auto expected = .25f*(1.f+Chain::levelGain(-60));
+        if (std::abs(result.getSample(0,63)-expected)>1.e-6f
+            || std::abs(result.getSample(1,63)+expected*.5f)>1.e-6f) return 94;
+    }
     const auto deletionMatches = [](std::initializer_list<int> before,int erased,std::initializer_list<int> after) {
         Patch patch(before.size());
         size_t i = 0;
@@ -1422,6 +1512,14 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     // Verify planning includes the unprocessed channel and both channels of
     // the fast return, even for a short block and an asymmetric graph.
     if (host.setDelayCompensation(true).isNotEmpty()) return 88;
+    const auto oldLatency = host.pluginLatency();
+    const auto oldSerial = host.chainSerial();
+    if (host.setReturnLevel(0,-60).isEmpty() || host.setReturnLevel(1,-601).isEmpty()
+        || host.setReturnLevel(1,-60).isNotEmpty() || host.chainSerial()!=oldSerial
+        || host.pluginLatency()!=oldLatency || host.plugins()[1].returnLevel!=-60
+        || host.savePreset(0,"PDC and levels").isNotEmpty() || host.preload(0).isNotEmpty()
+        || host.recall(0).isNotEmpty() || !host.delayCompensation()
+        || host.plugins()[1].returnLevel!=-60 || !render()) return 95;
     auto* plan = h.working;
     plan->nodes[1].plugin->setLatencySamples(128);
     plan->nodes[2].plugin->setLatencySamples(0);
