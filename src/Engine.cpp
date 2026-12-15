@@ -716,7 +716,7 @@ bool LiveEngine::chainApplied() const {
 }
 String LiveEngine::status() const {
     if (impl->working->compensationStale.load(std::memory_order_relaxed))
-        return "PDC paused: VST latency changed. Click Refresh PDC.";
+        return "PDC paused: VST latency changed. Open the PDC menu to refresh or turn it off.";
     return impl->notice;
 }
 bool LiveEngine::delayCompensation() const { return impl->working->compensate; }
