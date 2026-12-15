@@ -44,7 +44,7 @@ struct Meter final : Component
         clip = peak >= 1.0f || ! std::isfinite (peak) ? 35 : jmax (0, clip - 1);
         repaint();
     }
-    void reset() { level = 0.f; clip = 0; repaint(); }
+    void reset() { if (level!=0.f || clip!=0) { level = 0.f; clip = 0; repaint(); } }
     void paint (Graphics& g) override
     {
         auto r = getLocalBounds();
@@ -617,8 +617,9 @@ private:
             [safe = SafePointer<LivePanel> (this), button = SafePointer<Component> (&anchor),index,serial,fx] (int id)
             {
                 if (!safe || !safe->engine.isCurrentChain(serial) || id<=0) return;
-                if (id==300 && button)
+                if (id==300)
                 {
+                    if (!button) return;
                     auto slider = std::make_unique<Slider>(Slider::LinearHorizontal,Slider::TextBoxRight);
                     slider->setSize (320,56);
                     slider->setTitle ("Parallel return level");
