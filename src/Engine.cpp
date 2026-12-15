@@ -258,7 +258,12 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     std::vector<std::unique_ptr<Chain>> pool;
     std::array<Chain*,slotCount> slots{};
     std::array<String,slotCount> names;
-    std::unique_ptr<Editor> editor;
+    std::vector<std::unique_ptr<Editor>> editors;
+    Editor* findEditor(const AudioPluginInstance* plugin) const {
+        const auto it = std::find_if(editors.begin(),editors.end(),
+            [plugin](const auto& editor) { return editor->plugin==plugin; });
+        return it==editors.end() ? nullptr : it->get();
+    }
     Chain* working = nullptr;
     int selected = -1;
     std::uint64_t chainSerial = 0, nextChainId = 0;
@@ -313,7 +318,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             manager.closeAudioDevice();
         }
         stopLearn();
-        editor.reset();
+        editors.clear();
         pool.clear();
     }
     bool fresh(const Chain* c) const {
@@ -346,7 +351,8 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     void select(Chain* target, int slot) {
         gate.cancelRecovery();
         stopLearn();
-        editor.reset();
+        // Editors are tied to the exact processor, never a rack index.
+        if (working!=target) editors.clear();
         if (valid(slot)) target->restoreMappedValues();
         working = target;
         ++chainSerial;
@@ -387,6 +393,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             auto& node = working->nodes[size_t(learnEffect)];
             const int touchedIndex = touched.exchange(-1);
             if (listened) {
+                const auto* editor = findEditor(listened);
                 if (!editor || !editor->isVisible()) {
                     stopLearn();
                     notice = "MIDI Learn cancelled: plug-in editor closed";
@@ -697,14 +704,20 @@ String LiveEngine::openEditor(int i) {
     auto& h = *impl;
     if (i<0 || i>=int(h.working->nodes.size())) return "Select an effect";
     if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
-    cancelMidiLearn();
     auto& plugin = *h.working->nodes[size_t(i)].plugin;
-    if (h.editor && h.editor->plugin==&plugin) {
-        h.editor->setVisible(true);
-        h.editor->toFront(true);
+    if (auto* editor = h.findEditor(&plugin)) {
+        editor->setVisible(true);
+        editor->toFront(true);
     } else {
-        h.editor.reset();
-        h.editor = std::make_unique<Editor>(plugin,[this] { setMuted(true); });
+        auto window = std::make_unique<Editor>(plugin,[this] { setMuted(true); });
+        if (auto* display = Desktop::getInstance().getDisplays().getDisplayForRect(window->getBounds())) {
+            const int offset = 26*int(h.editors.size()%8);
+            const auto bounds = window->getBounds().translated(offset,offset);
+            window->setBounds(bounds.constrainedWithin(display->userArea.withSizeKeepingCentre(
+                std::max(display->userArea.getWidth(),bounds.getWidth()),
+                std::max(display->userArea.getHeight(),bounds.getHeight()))));
+        }
+        h.editors.push_back(std::move(window));
     }
     return {};
 }
@@ -763,8 +776,8 @@ String LiveEngine::armMidiLearn(int effect,const String& parameterId) {
         if (auto error = openEditor(effect); error.isNotEmpty()) return error;
     } else {
         if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
-        cancelMidiLearn();
     }
+    cancelMidiLearn();
     h.learnEffect = effect;
     h.learnParameter = parameterId;
     h.learnUntil = Time::getMillisecondCounterHiRes()+20000;
@@ -1208,8 +1221,8 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         if (host.isMidiLearning(0) || std::none_of(bindings.begin(),bindings.end(),[&](const auto& b) {
             return b.id==tested && b.channel==2 && b.cc==7;
         })) return 55;
-        auto* editor = h.editor.get();
-        if (host.armMidiLearn(0).isNotEmpty() || h.editor.get()!=editor) return 56;
+        auto* editor = h.findEditor(h.working->nodes[0].plugin.get());
+        if (!editor || host.armMidiLearn(0).isNotEmpty() || h.findEditor(h.working->nodes[0].plugin.get())!=editor) return 56;
         if (host.midiSummary(0)!="Move VST knob") return 59;
         if (!editor->getContentComponent()->keyPressed(KeyPress(KeyPress::escapeKey)) || !host.muted() || host.isMidiLearning(0)) return 60;
         host.setMuted(false);
@@ -1217,7 +1230,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         editor->closeButtonPressed();
         h.timerCallback();
         if (host.isMidiLearning(0) || h.listened) return 57;
-        h.editor.reset();
+        h.editors.clear();
     }
     if (host.setBypass(0,true).isNotEmpty() || host.pluginLatency()!=0 || !render()) return 27;
     h.timerCallback();
@@ -1230,7 +1243,18 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.savePreset(0,"Parallel").isNotEmpty() || host.preload(0).isNotEmpty()
         || host.recall(0).isNotEmpty() || host.plugins()[2].source!=0 || host.plugins()[2].mode!=M::right
         || !render()) return 65;
-    if (host.setSend(-1,2,true).isNotEmpty() || host.plugins()[2].source!=-1 || !render()) return 66;
+    if (host.openEditor(0).isNotEmpty() || host.openEditor(1).isNotEmpty()
+        || host.openEditor(2).isNotEmpty() || h.editors.size()!=3) return 68;
+    auto* first = h.findEditor(h.working->nodes[0].plugin.get());
+    auto* second = h.findEditor(h.working->nodes[1].plugin.get());
+    auto* third = h.findEditor(h.working->nodes[2].plugin.get());
+    if (!first || !second || !third || !first->isVisible() || !second->isVisible() || !third->isVisible()) return 69;
+    second->closeButtonPressed();
+    if (!first->isVisible() || second->isVisible() || !third->isVisible()) return 70;
+    if (host.openEditor(1).isNotEmpty() || h.editors.size()!=3 || !second->isVisible()) return 71;
+    if (!third->getContentComponent()->keyPressed(KeyPress(KeyPress::escapeKey)) || !host.muted()) return 72;
+    host.setMuted(false);
+    if (host.setSend(-1,2,true).isNotEmpty() || host.plugins()[2].source!=-1 || !h.editors.empty() || !render()) return 66;
     if (host.removePlugin(0).isNotEmpty() || host.plugins()[0].source!=-1 || !render()) return 67;
     h.audioDeviceStopped();
     return 0;
