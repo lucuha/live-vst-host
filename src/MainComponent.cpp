@@ -44,6 +44,7 @@ struct Meter final : Component
         clip = peak >= 1.0f || ! std::isfinite (peak) ? 35 : jmax (0, clip - 1);
         repaint();
     }
+    void reset() { if (level!=0.f || clip!=0) { level = 0.f; clip = 0; repaint(); } }
     void paint (Graphics& g) override
     {
         auto r = getLocalBounds();
@@ -74,6 +75,17 @@ struct FxRow final : Component
         for (auto* b : { &toggle, &edit, &midi, &route, &up, &down, &remove })
             addAndMakeVisible (*b);
         style (remove, key, red);
+        addChildComponent (inputLevel);
+        addChildComponent (outputLevel);
+    }
+    void setMeters (bool show)
+    {
+        if (show==inputLevel.isVisible()) return;
+        inputLevel.setVisible (show);
+        outputLevel.setVisible (show);
+        inputLevel.reset();
+        outputLevel.reset();
+        resized();
     }
     void resized() override
     {
@@ -88,6 +100,12 @@ struct FxRow final : Component
         edit.setBounds (controls.removeFromRight (60).reduced (2));
         title.setBounds (line.removeFromTop (23));
         delay.setBounds (line.removeFromTop (19));
+        if (inputLevel.isVisible())
+        {
+            auto meterLine = line.removeFromBottom (22);
+            inputLevel.setBounds (meterLine.removeFromLeft (meterLine.getWidth()/2).withTrimmedRight (8));
+            outputLevel.setBounds (meterLine.withTrimmedLeft (8));
+        }
         midiState.setBounds (line);
     }
     void paint (Graphics& g) override
@@ -96,6 +114,7 @@ struct FxRow final : Component
         g.fillRoundedRectangle (getLocalBounds().reduced (0, 2).toFloat(), 8);
     }
     Label title, delay, midiState;
+    Meter inputLevel { "IN" }, outputLevel { "OUT" };
     TextButton toggle, edit { "Edit" }, midi { "MIDI" }, route { "Route" }, up { "Up" }, down { "Down" }, remove { "Remove" };
 };
 
@@ -132,6 +151,14 @@ public:
         board.addAndMakeVisible (outMeter);
         board.addAndMakeVisible (preset);
         board.addAndMakeVisible (showLatency);
+        board.addAndMakeVisible (showFxMeters);
+        showFxMeters.setTitle ("Show input and output peak meters for each effect");
+        showFxMeters.setToggleState (true, dontSendNotification);
+        engine.setEffectMeters (true);
+        showFxMeters.onClick = [this] {
+            engine.setEffectMeters (showFxMeters.getToggleState());
+            refreshChain();
+        };
         board.addAndMakeVisible (pdc);
         pdc.setTitle ("Align parallel paths using latency reported by VSTs");
         pdc.onClick = [this] {
@@ -304,6 +331,10 @@ public:
         showLatency.setBounds (stats.removeFromLeft (96));
         autoResume.setBounds (stats.removeFromLeft (132));
         pdc.setBounds (stats.removeFromLeft (112).reduced (3));
+        if (stats.getWidth()>=380)
+            showFxMeters.setBounds (stats.removeFromLeft (110));
+        else
+            showFxMeters.setBounds (stats.removeFromRight (104));
         latency.setBounds (stats);
         auto left = area.removeFromLeft (262);
         area.removeFromLeft (22);
@@ -586,8 +617,9 @@ private:
             [safe = SafePointer<LivePanel> (this), button = SafePointer<Component> (&anchor),index,serial,fx] (int id)
             {
                 if (!safe || !safe->engine.isCurrentChain(serial) || id<=0) return;
-                if (id==300 && button)
+                if (id==300)
                 {
+                    if (!button) return;
                     auto slider = std::make_unique<Slider>(Slider::LinearHorizontal,Slider::TextBoxRight);
                     slider->setSize (320,56);
                     slider->setTitle ("Parallel return level");
@@ -674,7 +706,7 @@ private:
 
     void positionRows()
     {
-        constexpr int rowHeight = 104;
+        const int rowHeight = showFxMeters.getToggleState() ? 126 : 104;
         rack.setSize (jmax (1, viewport.getWidth() - viewport.getScrollBarThickness() - 3),
                       jmax (1, (int) rows.size() * rowHeight));
         int y = 0;
@@ -689,7 +721,9 @@ private:
 
     void refreshChain()
     {
-        rackSerial = engine.chainSerial();
+        const auto serial = engine.chainSerial();
+        const bool changed = rackSerial!=serial;
+        rackSerial = serial;
         // Only rebuild on the timer, never destroy a button from its own callback.
         const auto plugins = engine.plugins();
         while (rows.size() > plugins.size()) rows.pop_back();
@@ -715,6 +749,8 @@ private:
         {
             auto& row = *rows[i];
             const auto& fx = plugins[i];
+            row.setMeters (showFxMeters.getToggleState());
+            if (changed) { row.inputLevel.reset(); row.outputLevel.reset(); }
             row.title.setText (String ((int) i + 1) + "   " + fx.name, dontSendNotification);
             row.edit.setTitle ("Open effect " + String ((int) i + 1) + " " + fx.name + " editor");
             row.route.setTitle ("Routing for effect " + String ((int) i + 1) + " " + fx.name);
@@ -792,6 +828,17 @@ private:
     {
         inMeter.update (engine.inputPeak());
         outMeter.update (engine.peak());
+        if (showFxMeters.getToggleState() && rackIsCurrent())
+            for (size_t i=0;i<rows.size();++i)
+            {
+                const auto peaks = engine.takeEffectPeaks ((int)i);
+                if (rows[i]->getBounds().intersects (viewport.getViewArea()))
+                {
+                    rows[i]->inputLevel.update (peaks.in);
+                    rows[i]->outputLevel.update (peaks.out);
+                }
+                else { rows[i]->inputLevel.reset(); rows[i]->outputLevel.reset(); }
+            }
         if (messageTicks > 0) --messageTicks;
         const auto applied = engine.chainApplied();
         if (++tick % 5 != 1 && lastSlot == engine.activeSlot() && lastApplied == applied && rackIsCurrent()) return;
@@ -846,7 +893,7 @@ private:
     TextButton previous { "<" }, next { ">" }, settings { "Setup (mutes)" }, mute,
                add { "+  Add VST3" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };
     ToggleButton autoResume { "Auto-resume" };
-    ToggleButton showLatency { "Latency" }, instant { "One-click recall (ready slots)" };
+    ToggleButton showFxMeters { "FX meters" }, showLatency { "Latency" }, instant { "One-click recall (ready slots)" };
     ComboBox input;
     TextEditor preset;
     String message, lastEngineStatus;
