@@ -63,6 +63,9 @@ public:
     int pluginLatency() const;
     float inputPeak() const;
     float peak() const;
+    struct EffectPeaks { float in{}, out{}; };
+    void setEffectMeters(bool enabled);
+    EffectPeaks takeEffectPeaks(int effect);
     juce::String status() const;
 private:
     juce::String detachPresetForEditing();
