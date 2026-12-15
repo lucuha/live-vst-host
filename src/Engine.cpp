@@ -66,6 +66,7 @@ struct Node {
     std::unique_ptr<AudioPluginInstance> plugin;
 };
 struct Chain {
+    std::uint64_t id = 0;
     std::vector<Node> nodes;
     MidiBuffer midi;
     double rate = 0;
@@ -135,14 +136,45 @@ bool configure(AudioProcessor& fx) {
     }
     return false;
 }
+class EditorPanel final : public Component, private ComponentListener {
+public:
+    EditorPanel(AudioProcessorEditor* editor, std::function<void()> mute)
+        : content(editor), emergencyMute(std::move(mute)) {
+        addAndMakeVisible(button);
+        addAndMakeVisible(*content);
+        button.onClick = emergencyMute;
+        content->addComponentListener(this);
+        setSize(std::max(154,content->getWidth()),content->getHeight()+34);
+    }
+    ~EditorPanel() override { content->removeComponentListener(this); }
+    void resized() override {
+        const ScopedValueSetter<bool> guard(layingOut,true);
+        auto area = getLocalBounds();
+        button.setBounds(area.removeFromTop(34).reduced(3));
+        content->setBounds(area);
+    }
+    bool keyPressed(const KeyPress& key) override {
+        if (key!=KeyPress(KeyPress::escapeKey)) return false;
+        emergencyMute();
+        return true;
+    }
+private:
+    void componentMovedOrResized(Component&, bool, bool sized) override {
+        if (sized && !layingOut) setSize(std::max(154,content->getWidth()),content->getHeight()+34);
+    }
+    bool layingOut = false;
+    std::unique_ptr<AudioProcessorEditor> content;
+    std::function<void()> emergencyMute;
+    TextButton button{"Emergency mute"};
+};
 struct Editor final : DocumentWindow {
-    explicit Editor(AudioPluginInstance& fx)
+    explicit Editor(AudioPluginInstance& fx,std::function<void()> mute)
         : DocumentWindow(fx.getName(), Colours::darkgrey, DocumentWindow::closeButton), plugin(&fx) {
         setUsingNativeTitleBar(true);
         auto* content = fx.hasEditor() ? fx.createEditorAndMakeActive() : nullptr;
         if (!content) content = new GenericAudioProcessorEditor(fx);
         setResizable(content->isResizable(),false);
-        setContentOwned(content,true);
+        setContentOwned(new EditorPanel(content,std::move(mute)),true);
         centreWithSize(getWidth(),getHeight());
         setVisible(true);
     }
@@ -166,7 +198,8 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     std::unique_ptr<Editor> editor;
     Chain* working = nullptr;
     int selected = -1;
-    std::uint64_t chainSerial = 0;
+    std::uint64_t chainSerial = 0, nextChainId = 0;
+    std::atomic<std::uint64_t> renderedChain{0};
     String notice;
     File testFile;
     File pathFor(int slot) const { return testFile==File() ? preset(slot) : testFile; }
@@ -225,6 +258,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     }
     Chain* make(Patch patch, String& error) {
         auto chain = std::make_unique<Chain>();
+        chain->id = ++nextChainId;
         chain->rate = rate.load();
         chain->block = block.load();
         chain->midi.ensureSize(4096);
@@ -313,9 +347,9 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                     auto existing = std::find_if(bindings.begin(),bindings.end(),
                         [this](const auto& b) { return b.id==learnParameter; });
                     const MidiBinding mapping{learnParameter,key,param->getValue()};
-                    if (existing!=bindings.end()) *existing = mapping;
-                    else if (bindings.size()<maxMidiBindings) bindings.push_back(mapping);
-                    else { stopLearn(); notice = "Too many MIDI assignments for this effect"; return; }
+                    if (existing!=bindings.end()) bindings.erase(existing);
+                    else if (bindings.size()>=maxMidiBindings) { stopLearn(); notice = "Too many MIDI assignments for this effect"; return; }
+                    bindings.push_back(mapping);
                     notice = "Learned CH " + String(live::MidiControls::channel(key))
                         + " CC " + String(live::MidiControls::controller(key))
                         + " -> " + param->getName(48) + ". Save preset to keep it.";
@@ -400,6 +434,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     void audioDeviceStopped() override {
         interruptDevice();
         ioLatency.store(0);
+        renderedChain.store(0);
         if (incoming) {
             current->pins.fetch_sub(1);
             current = std::exchange(incoming,nullptr);
@@ -470,6 +505,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                 current->pins.fetch_sub(1);
                 current = std::exchange(incoming,nullptr);
             }
+            renderedChain.store(fresh(current) ? current->id : 0, std::memory_order_relaxed);
             offset+=n;
         }
         publishPeak(inPeak,inMax);
@@ -524,6 +560,9 @@ int LiveEngine::pluginLatency() const { return impl->working->latency(); }
 float LiveEngine::inputPeak() const { return impl->inPeak.exchange(0.f); }
 float LiveEngine::peak() const { return impl->outPeak.exchange(0.f); }
 int LiveEngine::activeSlot() const { return impl->selected; }
+bool LiveEngine::chainApplied() const {
+    return impl->renderedChain.load(std::memory_order_relaxed)==impl->working->id;
+}
 String LiveEngine::status() const { return impl->notice; }
 String LiveEngine::presetName(int slot) const { return valid(slot) ? impl->names[slot] : String(); }
 bool LiveEngine::ready(int slot) const { return valid(slot) && impl->fresh(impl->slots[slot]); }
@@ -577,7 +616,7 @@ String LiveEngine::openEditor(int i) {
         h.editor->toFront(true);
     } else {
         h.editor.reset();
-        h.editor = std::make_unique<Editor>(plugin);
+        h.editor = std::make_unique<Editor>(plugin,[this] { setMuted(true); });
     }
     return {};
 }
@@ -609,6 +648,17 @@ std::vector<LiveEngine::MidiTarget> LiveEngine::midiTargets(int effect) const {
 }
 
 bool LiveEngine::isMidiLearning(int effect) const { return impl->learnEffect==effect && effect>=0; }
+String LiveEngine::midiSummary(int effect) const {
+    if (isMidiLearning(effect))
+        return impl->learnParameter.isEmpty() ? "Move VST knob" : "Move MIDI pedal";
+    if (!isPositiveAndBelow(effect,int(impl->working->nodes.size()))) return {};
+    const auto& bindings = impl->working->nodes[size_t(effect)].effect.bindings;
+    if (bindings.empty()) return {};
+    const auto key = bindings.back().key;
+    return "CH " + String(live::MidiControls::channel(key)) + " / CC "
+        + String(live::MidiControls::controller(key))
+        + (bindings.size()>1 ? "  +" + String(int(bindings.size())-1) : String());
+}
 void LiveEngine::cancelMidiLearn() {
     if (impl->learnEffect>=0) { impl->stopLearn(); impl->notice.clear(); }
 }
@@ -845,7 +895,7 @@ int LiveEngine::runOfflineTest() {
     pc(42);
     if (engine.activeSlot()!=-1 || engine.status().isEmpty()) return 7;
     pc(127);
-    if (!process(.25f) || !h.incoming || engine.activeSlot()!=127) return 8;
+    if (!process(.25f) || !h.incoming || engine.activeSlot()!=127 || engine.chainApplied()) return 8;
     pc(127);
     pc(0);
     for (int j=0;j<11;++j) {
@@ -979,7 +1029,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         if (host.armMidiLearn(0,tested).isNotEmpty() || !host.isMidiLearning(0)) return 40;
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
         h.timerCallback();
-        if (host.isMidiLearning(0) || p->getValue()!=initial) return 41;
+        if (host.isMidiLearning(0) || p->getValue()!=initial || host.midiSummary(0)!="CH 3 / CC 11") return 41;
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(4,11,127));
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,12,127));
         h.timerCallback();
@@ -1057,6 +1107,10 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         })) return 55;
         auto* editor = h.editor.get();
         if (host.armMidiLearn(0).isNotEmpty() || h.editor.get()!=editor) return 56;
+        if (host.midiSummary(0)!="Move VST knob") return 59;
+        if (!editor->getContentComponent()->keyPressed(KeyPress(KeyPress::escapeKey)) || !host.muted() || host.isMidiLearning(0)) return 60;
+        host.setMuted(false);
+        if (host.armMidiLearn(0).isNotEmpty()) return 61;
         editor->closeButtonPressed();
         h.timerCallback();
         if (host.isMidiLearning(0) || h.listened) return 57;
