@@ -135,9 +135,15 @@ public:
         board.addAndMakeVisible (pdc);
         pdc.setTitle ("Align parallel paths using latency reported by VSTs");
         pdc.onClick = [this] {
-            const bool enabled = engine.delayCompensationNeedsRefresh() || !engine.delayCompensation();
-            report (engine.setDelayCompensation(enabled),enabled ? "PDC on. Save to keep it." : "PDC off. Save to keep it.");
-            updatePdc();
+            if (!engine.delayCompensationNeedsRefresh()) { changePdc (!engine.delayCompensation()); return; }
+            PopupMenu menu;
+            menu.addItem (1, "Refresh PDC");
+            menu.addItem (2, "Turn PDC off");
+            const auto serial = engine.chainSerial();
+            menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&pdc),
+                [safe = SafePointer<LivePanel> (this),serial] (int id) {
+                    if (safe && id!=0 && safe->engine.isCurrentChain(serial)) safe->changePdc (id==1);
+                });
         };
         board.addAndMakeVisible (autoResume);
         autoResume.onClick = [this] {
@@ -752,8 +758,13 @@ private:
         input.setSelectedId (channels.isEmpty() ? 0 : engine.inputChannel() + 1, dontSendNotification);
     }
 
+    void changePdc(bool enabled) {
+        report (engine.setDelayCompensation(enabled),enabled ? "PDC on. Save to keep it." : "PDC off. Save to keep it.");
+        updatePdc();
+    }
+
     void updatePdc() {
-        pdc.setButtonText (engine.delayCompensationNeedsRefresh() ? "Refresh PDC" : engine.delayCompensation() ? "PDC: On" : "PDC: Off");
+        pdc.setButtonText (engine.delayCompensationNeedsRefresh() ? "PDC: Paused" : engine.delayCompensation() ? "PDC: On" : "PDC: Off");
     }
 
     void timerCallback() override
