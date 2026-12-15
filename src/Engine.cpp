@@ -59,8 +59,11 @@ struct Effect {
     MemoryBlock state;
     bool bypass = false;
     std::vector<MidiBinding> bindings;
+    int source = LiveEngine::previousEffect;
+    LiveEngine::RouteMode mode = LiveEngine::RouteMode::stereo;
 };
 using Patch = std::vector<Effect>;
+int routeSource(int index,int source) { return source==LiveEngine::previousEffect ? index-1 : source; }
 struct Node {
     Effect effect;
     std::unique_ptr<AudioPluginInstance> plugin;
@@ -69,6 +72,10 @@ struct Chain {
     std::uint64_t id = 0;
     std::vector<Node> nodes;
     MidiBuffer midi;
+    std::vector<AudioBuffer<float>> stages;
+    AudioBuffer<float> single;
+    std::vector<int> ends;
+    bool parallel = false;
     double rate = 0;
     int block = 0;
     // Message thread holds ownership. Pending, playing and fading pointers
@@ -77,9 +84,15 @@ struct Chain {
 
     ~Chain() { for (auto& n : nodes) n.plugin->releaseResources(); }
     int latency() const {
+        std::array<int64,maxEffects> path{};
         int64 total = 0;
-        for (auto& n : nodes)
-            if (!n.effect.bypass) total += std::max(0, n.plugin->getLatencySamples());
+        for (int i=0; i<int(nodes.size()); ++i) {
+            const auto& n = nodes[size_t(i)];
+            const int source = routeSource(i,n.effect.source);
+            path[size_t(i)] = (source>=0 ? path[size_t(source)] : 0)
+                + (n.effect.bypass ? 0 : std::max(0,n.plugin->getLatencySamples()));
+            total = std::max(total,path[size_t(i)]);
+        }
         return static_cast<int>(std::min<int64>(total, 0x7fffffff));
     }
     Patch snapshot() const {
@@ -87,7 +100,7 @@ struct Chain {
         // VST3 getState is a UI-thread call. Only explicit edits and saves
         // snapshot a live processor; MIDI recall never serialises a plug-in.
         for (auto& n : nodes) {
-            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings});
+            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings, n.effect.source, n.effect.mode});
             for (auto& binding : p.back().bindings)
                 if (auto* param = hosted(*n.plugin,binding.id))
                     binding.savedValue = jlimit(0.f,1.f,live::finiteOrZero(param->getValue()));
@@ -101,24 +114,74 @@ struct Chain {
                 if (auto* param = hosted(*node.plugin,binding.id); param && param->getValue()!=binding.savedValue)
                     param->setValueNotifyingHost(binding.savedValue);
     }
-    bool render(AudioBuffer<float>& buffer, int frames) {
+    void prepareRouting() {
+        std::array<bool,maxEffects> feeds{};
+        bool needsMono = false;
+        for (int i=0; i<int(nodes.size()); ++i) {
+            const auto& effect = nodes[size_t(i)].effect;
+            const int source = routeSource(i,effect.source);
+            if (source>=0) feeds[size_t(source)] = true;
+            parallel |= source!=i-1;
+            needsMono |= effect.mode==LiveEngine::RouteMode::left || effect.mode==LiveEngine::RouteMode::right;
+        }
+        if (needsMono) single.setSize(2,block);
+        if (!parallel) return;
+        stages.resize(nodes.size());
+        for (int i=0; i<int(nodes.size()); ++i) {
+            stages[size_t(i)].setSize(2,block);
+            if (!feeds[size_t(i)]) ends.push_back(i);
+        }
+    }
+    bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames) {
+        if (n.effect.bypass) return true;
+        auto& fx = *n.plugin;
+        const int inputs = fx.getTotalNumInputChannels(), outputs = fx.getTotalNumOutputChannels();
+        if (inputs<1 || inputs>2 || outputs<1 || outputs>2 || fx.isSuspended()) return false;
+        using M = LiveEngine::RouteMode;
+        const auto mode = n.effect.mode;
+        const int side = mode==M::left ? 0 : mode==M::right ? 1 : -1;
+        auto& work = side>=0 ? single : buffer;
+        if (side>=0)
+            for (int c=0;c<2;++c) work.copyFrom(c,0,buffer,side,0,frames);
+        if (mode==M::swap)
+            for (int j=0;j<frames;++j) std::swap(work.getWritePointer(0)[j],work.getWritePointer(1)[j]);
+        float* left = work.getWritePointer(0);
+        float* right = work.getWritePointer(1);
+        if (inputs==1) {
+            for (int j=0;j<frames;++j) left[j] = .5f*(left[j]+right[j]);
+            FloatVectorOperations::clear(right,frames);
+        }
+        float* channels[]{left,right};
+        AudioBuffer<float> view(channels,std::max(inputs,outputs),frames);
+        midi.clear();
+        fx.processBlock(view,midi);
+        if (outputs==1) FloatVectorOperations::copy(right,left,frames);
+        if (side>=0) buffer.copyFrom(side,0,work,side,0,frames);
+        return true;
+    }
+    bool render(AudioBuffer<float>& buffer,int frames) {
         bool ready = true;
-        auto* left = buffer.getWritePointer(0);
-        auto* right = buffer.getWritePointer(1);
-        float* channels[] = {left,right};
-        for (auto& n : nodes) {
-            if (n.effect.bypass) continue;
-            auto& fx = *n.plugin;
-            const int inputs = fx.getTotalNumInputChannels(), outputs = fx.getTotalNumOutputChannels();
-            if (inputs < 1 || inputs > 2 || outputs < 1 || outputs > 2 || fx.isSuspended()) { ready = false; continue; }
-            if (inputs == 1) {
-                for (int j=0; j<frames; ++j) left[j] = .5f * (left[j] + right[j]);
-                FloatVectorOperations::clear(right,frames);
+        if (!parallel) {
+            for (auto& node : nodes) ready = renderNode(node,buffer,frames) && ready;
+            return ready;
+        }
+        for (int i=0;i<int(nodes.size());++i) {
+            auto& node = nodes[size_t(i)];
+            const int input = routeSource(i,node.effect.source);
+            const auto& source = input<0 ? buffer : stages[size_t(input)];
+            auto& out = stages[size_t(i)];
+            for (int c=0;c<2;++c) out.copyFrom(c,0,source,c,0,frames);
+            ready = renderNode(node,out,frames) && ready;
+        }
+        if (ends.size()==1) {
+            for (int c=0;c<2;++c) buffer.copyFrom(c,0,stages[size_t(ends.front())],c,0,frames);
+        } else {
+            // Equal-gain average keeps duplicated unity paths at unity instead of adding +6 dB.
+            const auto gain = 1.f/float(ends.size());
+            for (int c=0;c<2;++c) {
+                buffer.clear(c,0,frames);
+                for (int i : ends) buffer.addFrom(c,0,stages[size_t(i)],c,0,frames,gain);
             }
-            AudioBuffer<float> view(channels, std::max(inputs,outputs), frames);
-            midi.clear();
-            fx.processBlock(view,midi);
-            if (outputs == 1) FloatVectorOperations::copy(right,left,frames);
         }
         return ready;
     }
@@ -275,6 +338,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             p->prepareToPlay(chain->rate,chain->block);
             chain->nodes.push_back({std::move(e),std::move(p)});
         }
+        chain->prepareRouting();
         chain->restoreMappedValues();
         pool.push_back(std::move(chain));
         return pool.back().get();
@@ -569,7 +633,7 @@ bool LiveEngine::ready(int slot) const { return valid(slot) && impl->fresh(impl-
 std::vector<LiveEngine::PluginInfo> LiveEngine::plugins() const {
     std::vector<PluginInfo> list;
     for (auto& n : impl->working->nodes)
-        list.push_back({n.effect.desc.name,n.effect.bypass,n.plugin->getLatencySamples()});
+        list.push_back({n.effect.desc.name,n.effect.bypass,n.plugin->getLatencySamples(),n.effect.source,n.effect.mode});
     return list;
 }
 
@@ -590,14 +654,38 @@ String LiveEngine::movePlugin(int i, int delta) {
     auto patch = impl->working->snapshot();
     if (i<0 || i>=int(patch.size()) || (delta!=1 && delta!=-1) ||
         i+delta<0 || i+delta>=int(patch.size())) return "Cannot move this effect";
+    auto moved = [i,delta](int index) { return index==i ? i+delta : index==i+delta ? i : index; };
+    for (auto& fx : patch) if (fx.source>=0) fx.source = moved(fx.source);
     std::swap(patch[size_t(i)],patch[size_t(i+delta)]);
+    for (int j=0;j<int(patch.size());++j)
+        if (patch[size_t(j)].source>=j) return "Move would put an effect before its input source";
     return impl->replace(std::move(patch));
 }
 String LiveEngine::removePlugin(int i) {
     auto patch = impl->working->snapshot();
     if (i<0 || i>=int(patch.size())) return "Select an effect";
+    const int upstream = routeSource(i,patch[size_t(i)].source);
     patch.erase(patch.begin()+i);
+    for (auto& fx : patch) {
+        if (fx.source==i) fx.source = upstream;
+        if (fx.source>i) --fx.source;
+    }
     return impl->replace(std::move(patch));
+}
+String LiveEngine::setRouting(int effect,int source,RouteMode mode) {
+    if (!isPositiveAndBelow(effect,int(impl->working->nodes.size())) || source<previousEffect
+        || source>=effect || int(mode)<0 || int(mode)>3) return "Invalid routing";
+    auto patch = impl->working->snapshot();
+    patch[size_t(effect)].source = source;
+    patch[size_t(effect)].mode = mode;
+    return impl->replace(std::move(patch));
+}
+String LiveEngine::setSend(int source,int destination,bool enabled) {
+    if (!isPositiveAndBelow(destination,int(impl->working->nodes.size())) || source<hostInput
+        || source>=destination) return "Invalid destination";
+    const auto& target = impl->working->nodes[size_t(destination)].effect;
+    if (!enabled && routeSource(destination,target.source)!=source) return {};
+    return setRouting(destination, enabled ? source : hostInput,target.mode);
 }
 String LiveEngine::setBypass(int i, bool v) {
     auto patch = impl->working->snapshot();
@@ -708,12 +796,19 @@ String LiveEngine::savePreset(int slot,const String& name) {
     if (!valid(slot) || title.isEmpty() || title.length()>48) return "Enter a preset name (1-48 characters)";
     auto patch = impl->working->snapshot();
     XmlElement xml("LIVE_PRESET");
-    xml.setAttribute("version",1);
+    const bool routed = std::any_of(patch.begin(),patch.end(),[](const auto& fx) {
+        return fx.source!=previousEffect || fx.mode!=RouteMode::stereo;
+    });
+    xml.setAttribute("version",routed ? 2 : 1);
     xml.setAttribute("name",title);
     for (auto& e : patch) {
         auto* element = xml.createNewChildElement("effect");
         element->setAttribute("bypass",e.bypass);
         element->setAttribute("state",e.state.toBase64Encoding());
+        if (routed) {
+            element->setAttribute("source",e.source);
+            element->setAttribute("route",int(e.mode));
+        }
         element->addChildElement(e.desc.createXml().release());
         for (auto& b : e.bindings) {
             auto* map = element->createNewChildElement("midi");
@@ -745,7 +840,7 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
     if (text.containsIgnoreCase("<!DOCTYPE") || text.containsIgnoreCase("<!ENTITY"))
         return "Unsupported preset XML";
     auto xml = parseXML(text);
-    if (!xml || !xml->hasTagName("LIVE_PRESET") || !xml->compareAttribute("version","1"))
+    if (!xml || !xml->hasTagName("LIVE_PRESET") || (!xml->compareAttribute("version","1") && !xml->compareAttribute("version","2")))
         return "Invalid preset or unsupported version";
     name = xml->getStringAttribute("name").trim();
     if (name.isEmpty() || name.length()>48) return "Invalid preset name";
@@ -760,6 +855,14 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
             e.desc.fileOrIdentifier.startsWith("\\\\") || e.desc.fileOrIdentifier.startsWith("//") ||
             !File(e.desc.fileOrIdentifier).hasFileExtension("vst3") ||
             (requirePlugin && !File(e.desc.fileOrIdentifier).exists())) return "Missing or invalid VST3 in preset";
+        if (xml->compareAttribute("version","2")) {
+            const auto source = child->getStringAttribute("source");
+            const auto route = child->getStringAttribute("route");
+            if (!decimal(source,LiveEngine::previousEffect,int(patch.size())-1) || !decimal(route,0,3))
+                return "Invalid effect routing";
+            e.source = source.getIntValue();
+            e.mode = static_cast<LiveEngine::RouteMode>(route.getIntValue());
+        } else if (child->hasAttribute("source") || child->hasAttribute("route")) return "Invalid preset routing version";
         const auto state = child->getStringAttribute("state");
         if (state.getLargeIntValue() < 0 || state.getLargeIntValue() > state.length() ||
             !e.state.fromBase64Encoding(state) || e.state.toBase64Encoding()!=state)
@@ -1047,7 +1150,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.exportPreset(0,file).isNotEmpty() || file.loadFileAsString()!=saved ||
         host.exportPreset(0,file).isEmpty() || host.importPreset(0,file).isEmpty()) return 29;
     auto* before = h.slots[0];
-    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"2\" name=\"bad\"/>") ||
+    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"3\" name=\"bad\"/>") ||
         host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
         h.testFile.loadFileAsString()!=saved || host.activeSlot()!=0) return 30;
     if (tested.isNotEmpty()) {
@@ -1119,6 +1222,16 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.setBypass(0,true).isNotEmpty() || host.pluginLatency()!=0 || !render()) return 27;
     h.timerCallback();
     if (host.recall(0).isNotEmpty() || host.plugins()[0].bypassed || !render()) return 28;
+    if (host.addPlugin(trustedPlugin).isNotEmpty() || host.addPlugin(trustedPlugin).isNotEmpty()) return 62;
+    using M = LiveEngine::RouteMode;
+    if (host.setRouting(1,0,M::left).isNotEmpty() || host.setRouting(2,0,M::right).isNotEmpty()
+        || host.setRouting(0,1,M::stereo).isEmpty() || host.movePlugin(0,1).isEmpty()) return 63;
+    if (!h.working->parallel || h.working->ends!=std::vector<int>{1,2} || !render()) return 64;
+    if (host.savePreset(0,"Parallel").isNotEmpty() || host.preload(0).isNotEmpty()
+        || host.recall(0).isNotEmpty() || host.plugins()[2].source!=0 || host.plugins()[2].mode!=M::right
+        || !render()) return 65;
+    if (host.setSend(-1,2,true).isNotEmpty() || host.plugins()[2].source!=-1 || !render()) return 66;
+    if (host.removePlugin(0).isNotEmpty() || host.plugins()[0].source!=-1 || !render()) return 67;
     h.audioDeviceStopped();
     return 0;
 }
