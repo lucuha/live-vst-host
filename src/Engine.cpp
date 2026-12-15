@@ -93,6 +93,13 @@ float signalPeak(const AudioBuffer<float>& buffer, int first, int channels, int 
         peak = std::max(peak,buffer.getMagnitude(c,0,frames));
     return peak;
 }
+bool finiteSignal(const AudioBuffer<float>& buffer,int first,int channels,int frames) {
+    for (int c=first;c<first+channels;++c) {
+        const auto* samples = buffer.getReadPointer(c);
+        for (int i=0;i<frames;++i) if (!std::isfinite(samples[i])) return false;
+    }
+    return true;
+}
 struct Chain {
     std::uint64_t id = 0;
     std::vector<Node> nodes;
@@ -242,7 +249,7 @@ struct Chain {
             }
         }
     }
-    bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames,MeterPeaks* meter) {
+    bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames,MeterPeaks* meter,bool validateOutput = false) {
         using M = LiveEngine::RouteMode;
         const auto mode = n.effect.mode;
         const int side = mode==M::left ? 0 : mode==M::right ? 1 : -1;
@@ -273,17 +280,21 @@ struct Chain {
         if (meter) publishPeak(meter->in,signalPeak(view,0,inputs,frames));
         midi.clear();
         fx.processBlock(view,midi);
+        if (validateOutput && !finiteSignal(view,side==1 && outputs==2 ? 1 : 0,side<0 ? outputs : 1,frames))
+            return false;
         if (meter) publishPeak(meter->out,signalPeak(view,side==1 && outputs==2 ? 1 : 0,
                                                      side<0 ? outputs : 1,frames));
         if (outputs==1) FloatVectorOperations::copy(right,left,frames);
         if (side>=0) buffer.copyFrom(side,0,work,side,0,frames);
         return true;
     }
-    bool render(AudioBuffer<float>& buffer,int frames,bool collectMeters = false) {
+    bool render(AudioBuffer<float>& buffer,int frames,bool collectMeters = false,bool validateOutput = false) {
         bool ready = true;
         if (!parallel) {
-            for (size_t i=0;i<nodes.size();++i)
-                ready = renderNode(nodes[i],buffer,frames,collectMeters ? &meters[i] : nullptr) && ready;
+            for (size_t i=0;i<nodes.size();++i) {
+                ready = renderNode(nodes[i],buffer,frames,collectMeters ? &meters[i] : nullptr,validateOutput) && ready;
+                if (validateOutput && !ready) return false;
+            }
             return ready;
         }
         const bool align = compensate && ends.size()>1 && !compensationStale.load(std::memory_order_relaxed);
@@ -293,7 +304,8 @@ struct Chain {
             const auto& source = input<0 ? buffer : stages[size_t(input)];
             auto& out = stages[size_t(i)];
             for (int c=0;c<2;++c) out.copyFrom(c,0,source,c,0,frames);
-            ready = renderNode(node,out,frames,collectMeters ? &meters[size_t(i)] : nullptr) && ready;
+            ready = renderNode(node,out,frames,collectMeters ? &meters[size_t(i)] : nullptr,validateOutput) && ready;
+            if (validateOutput && !ready) return false;
             if (align) {
                 using M = LiveEngine::RouteMode;
                 if (node.effect.mode==M::left || node.effect.mode==M::right)
@@ -307,7 +319,7 @@ struct Chain {
                 returns[size_t(i)][size_t(c)].process(stages[size_t(i)].getWritePointer(c),frames);
             mixReturns(buffer,frames);
         }
-        return ready;
+        return ready && (!validateOutput || finiteSignal(buffer,0,2,frames));
     }
 };
 
@@ -387,7 +399,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     std::atomic<bool> effectMeters{false};
     int selected = -1;
     std::uint64_t chainSerial = 0, nextChainId = 0;
-    std::atomic<std::uint64_t> renderedChain{0};
+    std::atomic<std::uint64_t> renderedChain{0}, rejectedChain{0};
     String notice;
     File testFile;
     File pathFor(int slot) const { return testFile==File() ? preset(slot) : testFile; }
@@ -572,7 +584,23 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             }
         }
     }
+    void applySwitchFailure() {
+        const auto rejected = rejectedChain.exchange(0);
+        if (!rejected || working->id!=rejected) return; // A newer request already took over the UI.
+        const auto audible = renderedChain.load();
+        const auto it = std::find_if(pool.begin(),pool.end(),[audible](const auto& c) { return c->id==audible; });
+        if (it!=pool.end()) {
+            editors.clear();
+            stopLearn();
+            working = it->get();
+            ++chainSerial;
+            const auto slot = std::find(slots.begin(),slots.end(),working);
+            selected = slot==slots.end() ? -1 : int(slot-slots.begin());
+        }
+        notice = "Switch cancelled: target VST did not render correctly. Previous sound retained.";
+    }
     void timerCallback() override {
+        applySwitchFailure();
         if (changed.exchange(false) && !fresh(working)) {
             auto slot = selected;
             auto error = replace(working->snapshot());
@@ -684,7 +712,18 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             const bool metering = effectMeters.load(std::memory_order_relaxed);
             const bool rendered = prepared && current->render(a,n,metering && !incoming);
             if (!prepared) a.clear();
-            if (incoming) incoming->render(b,n,metering);
+            if (incoming) {
+                bool targetOk = false;
+                try { targetOk = incoming->render(b,n,metering,true); }
+                catch (...) { /* Never mix an incomplete candidate block. */ }
+                if (!targetOk) {
+                    const auto rejected = incoming->id;
+                    incoming->pins.fetch_sub(1);
+                    incoming = nullptr;
+                    renderedChain.store(current->id);
+                    rejectedChain.store(rejected);
+                }
+            }
             // A stale token cannot undo an Esc/mute between checking and enabling.
             if (recoveryToken) {
                 if (!autoResume.load() || gate.snapshot() != recoveryToken) {
@@ -1402,6 +1441,26 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         return peak>1.e-7f && !h.incoming && h.current==h.working;
     };
     if (!render()) return 22;
+    {
+        // Reject a suspended candidate without mixing its buffer or unpinning
+        // the playing preset. The next control tick also restores rack/slot.
+        const auto* previous = h.current;
+        String candidateError;
+        h.slots[127] = h.make(h.working->snapshot(),candidateError);
+        if (!h.slots[127]) return 101;
+        h.slots[127]->nodes[0].plugin->suspendProcessing(true);
+        if (host.recall(127).isNotEmpty()) return 102;
+        in.fill(.1f);
+        h.audioDeviceIOCallbackWithContext(inputs,1,outputs,2,128,{});
+        if (h.current!=previous || h.incoming || h.slots[127]->pins.load()!=0
+            || h.rejectedChain.load()!=h.slots[127]->id) return 103;
+        h.timerCallback();
+        if (h.working!=previous || !host.status().contains("Switch cancelled") || !render()) return 104;
+        AudioBuffer<float> invalidSignal(2,4);
+        invalidSignal.clear();
+        invalidSignal.setSample(1,3,std::numeric_limits<float>::infinity());
+        if (!finiteSignal(invalidSignal,0,1,4) || finiteSignal(invalidSignal,0,2,4)) return 105;
+    }
     host.setEffectMeters(true);
     if (!render()) return 99;
     const auto activePeaks = host.takeEffectPeaks(0);
