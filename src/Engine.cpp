@@ -406,13 +406,13 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         }
         chain->prepareRouting();
         chain->compensate = compensate;
+        chain->restoreMappedValues();
         size_t used = 0;
         for (const auto& old : pool) used += old->delayFloats;
         if (!chain->prepareCompensation(Chain::maxPool-std::min(used,Chain::maxPool))) {
             error = "Delay compensation buffer limit. Disable PDC or restart with fewer preloaded presets.";
             return nullptr;
         }
-        chain->restoreMappedValues();
         pool.push_back(std::move(chain));
         return pool.back().get();
     }
