@@ -14,6 +14,7 @@ public:
     std::vector<MidiTarget> midiTargets(int effect) const;
     juce::String armMidiLearn(int effect,const juce::String& parameterId = {});
     juce::String removeMidiBinding(int effect,const juce::String& parameterId);
+    juce::String midiSummary(int effect) const;
     bool isMidiLearning(int effect) const;
     void cancelMidiLearn();
     std::uint64_t chainSerial() const;
@@ -46,6 +47,7 @@ public:
     std::vector<PluginInfo> plugins() const;
     juce::String presetName(int slot) const;
     int activeSlot() const;
+    bool chainApplied() const;
     double sampleRate() const;
     int blockSize() const;
     int deviceLatency() const;
