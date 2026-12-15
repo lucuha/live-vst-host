@@ -132,6 +132,13 @@ public:
         board.addAndMakeVisible (outMeter);
         board.addAndMakeVisible (preset);
         board.addAndMakeVisible (showLatency);
+        board.addAndMakeVisible (pdc);
+        pdc.setTitle ("Align parallel paths using latency reported by VSTs");
+        pdc.onClick = [this] {
+            const bool enabled = engine.delayCompensationNeedsRefresh() || !engine.delayCompensation();
+            report (engine.setDelayCompensation(enabled),enabled ? "PDC on. Save to keep it." : "PDC off. Save to keep it.");
+            updatePdc();
+        };
         board.addAndMakeVisible (autoResume);
         autoResume.onClick = [this] {
             const auto error = engine.setAutoResume (autoResume.getToggleState());
@@ -287,9 +294,10 @@ public:
         area.removeFromTop (10);
         statusLine.setBounds (area.removeFromBottom (34));
         auto stats = area.removeFromBottom (34);
-        instant.setBounds (stats.removeFromLeft (262));
+        instant.setBounds (stats.removeFromLeft (220));
         showLatency.setBounds (stats.removeFromLeft (96));
-        autoResume.setBounds (stats.removeFromLeft (162));
+        autoResume.setBounds (stats.removeFromLeft (132));
+        pdc.setBounds (stats.removeFromLeft (112).reduced (3));
         latency.setBounds (stats);
         auto left = area.removeFromLeft (262);
         area.removeFromLeft (22);
@@ -744,6 +752,10 @@ private:
         input.setSelectedId (channels.isEmpty() ? 0 : engine.inputChannel() + 1, dontSendNotification);
     }
 
+    void updatePdc() {
+        pdc.setButtonText (engine.delayCompensationNeedsRefresh() ? "Refresh PDC" : engine.delayCompensation() ? "PDC: On" : "PDC: Off");
+    }
+
     void timerCallback() override
     {
         inMeter.update (engine.inputPeak());
@@ -754,6 +766,7 @@ private:
         refreshInput();
         refreshChain();
         updateMute();
+        updatePdc();
         if (lastSlot != engine.activeSlot() || lastApplied != applied)
         {
             lastApplied = applied;
@@ -811,6 +824,7 @@ private:
     std::uint64_t rackSerial = 0;
     bool hover = false, lastApplied = false;
     std::array<bool, 8> bankReady{};
+    TextButton pdc { "PDC: Off" };
     TextButton inputSend { "Input sends" };
     TextButton importButton { "Import XML" }, exportButton { "Export XML" };
     std::unique_ptr<FileChooser> chooser;
