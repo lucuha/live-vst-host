@@ -530,7 +530,9 @@ private:
             {
                 if (!safe || id==0 || !safe->engine.isCurrentChain (serial)) return;
                 if (id==1) { safe->messageTicks = 0; safe->report (safe->engine.armMidiLearn (index)); return; }
-                const auto& param = targets[(size_t) ((id-2)/2)].id;
+                const auto targetIndex = (id-2)/2;
+                if (id<2 || !isPositiveAndBelow (targetIndex,(int) targets.size())) return;
+                const auto& param = targets[(size_t) targetIndex].id;
                 safe->messageTicks = 0;
                 safe->report (id%2 ? safe->engine.removeMidiBinding (index,param)
                                     : safe->engine.armMidiLearn (index,param));
