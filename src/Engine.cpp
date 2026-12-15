@@ -2,6 +2,7 @@
 #include "RealtimeSwitch.h"
 #include "MidiControls.h"
 #include <utility>
+#include <initializer_list>
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
   #define NOMINMAX
@@ -64,6 +65,16 @@ struct Effect {
 };
 using Patch = std::vector<Effect>;
 int routeSource(int index,int source) { return source==LiveEngine::previousEffect ? index-1 : source; }
+void eraseEffect(Patch& patch,int index) {
+    const int upstream = routeSource(index,patch[size_t(index)].source);
+    patch.erase(patch.begin()+index);
+    for (int j=0;j<int(patch.size());++j) {
+        auto& source = patch[size_t(j)].source;
+        if (source==index || (j==index && source==LiveEngine::previousEffect && upstream!=j-1))
+            source = upstream;
+        else if (source>index) --source;
+    }
+}
 struct Node {
     Effect effect;
     std::unique_ptr<AudioPluginInstance> plugin;
@@ -279,7 +290,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     int learnEffect = -1;
     String learnParameter;
     double learnUntil = 0;
-    std::atomic<int> program{-1}, guitar{0}, block{512}, ioLatency{0};
+    std::atomic<int> guitar{0}, block{512}, ioLatency{0};
     std::atomic<double> rate{48000};
     std::atomic<bool> changed{false};
     live::OutputGate gate;
@@ -348,9 +359,9 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         pool.push_back(std::move(chain));
         return pool.back().get();
     }
-    void select(Chain* target, int slot) {
+    void select(Chain* target, int slot, bool fromMidi = false) {
         gate.cancelRecovery();
-        stopLearn();
+        stopLearn(!fromMidi);
         // Editors are tied to the exact processor, never a rack index.
         if (working!=target) editors.clear();
         if (valid(slot)) target->restoreMappedValues();
@@ -371,9 +382,9 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             listened = nullptr;
         }
     }
-    void stopLearn() {
+    void stopLearn(bool discardMidi = true) {
         stopListening();
-        controls.stop();
+        if (discardMidi) controls.stop();
         touched.store(-1);
         learnEffect = -1;
         learnParameter.clear();
@@ -450,10 +461,14 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             if (error.isNotEmpty()) notice = error;
             else selected = slot;
         }
-        const int pc = program.exchange(-1);
+        const int pc = controls.takeProgram();
         if (valid(pc)) {
-            if (fresh(slots[pc])) select(slots[pc],pc);
-            else notice = "PC " + String(pc) + ": preload this slot first";
+            if (fresh(slots[pc])) select(slots[pc],pc,true);
+            else {
+                stopLearn(false);
+                controls.discardFailedProgramControls(); // CC tied to a failed recall must not touch the old patch.
+                notice = "PC " + String(pc) + ": preload this slot first";
+            }
         }
         pollMidiControls();
         std::erase_if(pool,[this](const auto& c) {
@@ -462,23 +477,22 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         });
     }
     void handleIncomingMidiMessage(MidiInput*,const MidiMessage& m) override {
-        if (m.isProgramChange()) program.store(m.getProgramChangeNumber());
+        if (m.isProgramChange()) controls.receiveProgram(m.getProgramChangeNumber());
         else if (m.isController()) controls.receive(m.getChannel(),m.getControllerNumber(),m.getControllerValue());
     }
     void interruptDevice() {
         const auto change = gate.stopped();
         // Keep the original entitlement through repeated error/stop notifications.
-        if (live::OutputGate::isEnabled(change.before) && autoResume.load() && current && !incoming) {
+        if (live::OutputGate::isEnabled(change.before) && autoResume.load() && current) {
             savedInput = guitar.load();
             recoveryToken = change.after;
-        } else if (recoveryToken && recoveryToken == change.before && !live::OutputGate::isOnline(change.before)) {
+        } else if (recoveryToken && recoveryToken == change.before) {
             recoveryToken = change.after;
         } else recoveryToken = 0;
     }
     void beginRoute(Route next, int latency) {
         const auto stop = gate.stopped();
         const bool eligible = recoveryToken && recoveryToken == stop.before
-                           && !live::OutputGate::isOnline(stop.before)
                            && next.known() && route == next;
         route = std::move(next);
         inputCount = route.inputs.countNumberOfSetBits();
@@ -552,11 +566,14 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             if (incoming) incoming->render(b,n);
             // A stale token cannot undo an Esc/mute between checking and enabling.
             if (recoveryToken) {
-                const auto token = std::exchange(recoveryToken, 0u);
-                if (autoResume.load() && rendered && !incoming && source && channel == savedInput
-                    && ni == inputCount && no == outputCount && no > 0 && output[0]
-                    && (no == 1 || output[1]))
+                if (!autoResume.load() || gate.snapshot() != recoveryToken) {
+                    recoveryToken = 0;
+                } else if (rendered && !incoming && source && channel == savedInput
+                           && ni == inputCount && no == outputCount && no > 0 && output[0]
+                           && (no == 1 || output[1])) {
+                    const auto token = std::exchange(recoveryToken, 0u);
                     gate.enable(token);
+                }
             }
             const bool silent = !source || !live::OutputGate::isEnabled(gate.snapshot());
             for (int i=0; i<n; ++i) {
@@ -671,12 +688,7 @@ String LiveEngine::movePlugin(int i, int delta) {
 String LiveEngine::removePlugin(int i) {
     auto patch = impl->working->snapshot();
     if (i<0 || i>=int(patch.size())) return "Select an effect";
-    const int upstream = routeSource(i,patch[size_t(i)].source);
-    patch.erase(patch.begin()+i);
-    for (auto& fx : patch) {
-        if (fx.source==i) fx.source = upstream;
-        if (fx.source>i) --fx.source;
-    }
+    eraseEffect(patch,i);
     return impl->replace(std::move(patch));
 }
 String LiveEngine::setRouting(int effect,int source,RouteMode mode) {
@@ -971,6 +983,22 @@ String LiveEngine::recall(int slot) {
 // Exercises the real device callback without opening a driver, instantiating
 // third-party plug-ins, showing an editor, or changing any saved settings.
 int LiveEngine::runOfflineTest() {
+    const auto deletionMatches = [](std::initializer_list<int> before,int erased,std::initializer_list<int> after) {
+        Patch patch(before.size());
+        size_t i = 0;
+        for (int source : before) patch[i++].source = source;
+        eraseEffect(patch,erased);
+        if (patch.size()!=after.size()) return false;
+        i = 0;
+        for (int source : after) if (patch[i++].source!=source) return false;
+        return true;
+    };
+    constexpr int prev = previousEffect, inputSource = hostInput;
+    if (!deletionMatches({prev,prev,prev},1,{prev,prev})
+        || !deletionMatches({prev,prev,prev},0,{prev,prev})
+        || !deletionMatches({prev,inputSource,prev},1,{prev,inputSource})
+        || !deletionMatches({prev,inputSource,1},1,{prev,inputSource})
+        || !deletionMatches({prev,prev,0,prev,2,3},2,{prev,prev,0,0,2})) return 73;
     LiveEngine engine;
     auto& h = *engine.impl;
     if (!engine.muted() || engine.sampleRate()!=0.0) return 1;
@@ -1093,6 +1121,43 @@ int LiveEngine::runOfflineTest() {
         if (!process(0.f) || !engine.muted()) return 48+i;
     }
     h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    h.timerCallback();
+    engine.setMuted(false);
+    if (!process(.25f)) return 74;
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    input[0] = nullptr;
+    if (!process(0.f) || !engine.muted()) return 75;
+    input[0] = dry.data();
+    output[0] = nullptr;
+    h.audioDeviceIOCallbackWithContext(input,2,output,2,frames,{});
+    if (!engine.muted() || right.front()!=0.f) return 76;
+    output[0] = left.data();
+    if (!process(.25f) || engine.muted()) return 77;
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    input[0] = nullptr;
+    if (!process(0.f)) return 78;
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    input[0] = dry.data();
+    if (!process(.25f) || engine.muted()) return 79;
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    input[0] = nullptr;
+    if (!process(0.f) || !engine.muted()) return 80;
+    engine.setMuted(true);
+    input[0] = dry.data();
+    if (!process(0.f) || !engine.muted()) return 81;
+    engine.setMuted(false);
+    h.slots[2] = h.make({},error);
+    pc(2);
+    if (!process(.25f) || !h.incoming) return 82;
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!process(.25f) || engine.muted() || h.current != h.slots[2]) return 83;
+    h.audioDeviceStopped();
     return 0;
 }
 
@@ -1192,6 +1257,17 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,0));
         h.timerCallback();
         if (std::abs(p->getValue()-midiValue(*p,32))>1.e-6f) return 46;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,0));
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
+        h.timerCallback();
+        if (std::abs(p->getValue()-midiValue(*p,127))>1.e-6f) return 84;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,0));
+        h.timerCallback();
+        if (std::abs(p->getValue()-midiValue(*p,32))>1.e-6f) return 85;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,42));
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
+        h.timerCallback();
+        if (std::abs(p->getValue()-midiValue(*p,32))>1.e-6f) return 86;
         if (host.armMidiLearn(0,tested).isNotEmpty()) return 47;
         host.setMuted(true);
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(1,13,127));
