@@ -1403,7 +1403,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.exportPreset(0,file).isNotEmpty() || file.loadFileAsString()!=saved ||
         host.exportPreset(0,file).isEmpty() || host.importPreset(0,file).isEmpty()) return 29;
     auto* before = h.slots[0];
-    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"4\" name=\"bad\"/>") ||
+    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"5\" name=\"bad\"/>") ||
         host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
         h.testFile.loadFileAsString()!=saved || host.activeSlot()!=0) return 30;
     if (tested.isNotEmpty()) {
