@@ -137,7 +137,7 @@ bool configure(AudioProcessor& fx) {
 }
 struct Editor final : DocumentWindow {
     explicit Editor(AudioPluginInstance& fx)
-        : DocumentWindow(fx.getName(), Colours::darkgrey, DocumentWindow::closeButton) {
+        : DocumentWindow(fx.getName(), Colours::darkgrey, DocumentWindow::closeButton), plugin(&fx) {
         setUsingNativeTitleBar(true);
         auto* content = fx.hasEditor() ? fx.createEditorAndMakeActive() : nullptr;
         if (!content) content = new GenericAudioProcessorEditor(fx);
@@ -147,6 +147,7 @@ struct Editor final : DocumentWindow {
         setVisible(true);
     }
     void closeButtonPressed() override { setVisible(false); }
+    AudioPluginInstance* const plugin;
 };
 void publishPeak(std::atomic<float>& peak, float value) {
     float old = peak.load(std::memory_order_relaxed);
@@ -288,6 +289,11 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             auto& node = working->nodes[size_t(learnEffect)];
             const int touchedIndex = touched.exchange(-1);
             if (listened) {
+                if (!editor || !editor->isVisible()) {
+                    stopLearn();
+                    notice = "MIDI Learn cancelled: plug-in editor closed";
+                    return;
+                }
                 if (isPositiveAndBelow(touchedIndex,node.plugin->getParameters().size())) {
                     if (auto* param = dynamic_cast<HostedAudioProcessorParameter*>(node.plugin->getParameters()[touchedIndex]);
                         param && param->isAutomatable() && param->getParameterID().isNotEmpty()) {
@@ -565,8 +571,14 @@ String LiveEngine::openEditor(int i) {
     if (i<0 || i>=int(h.working->nodes.size())) return "Select an effect";
     if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
     cancelMidiLearn();
-    h.editor.reset();
-    h.editor = std::make_unique<Editor>(*h.working->nodes[size_t(i)].plugin);
+    auto& plugin = *h.working->nodes[size_t(i)].plugin;
+    if (h.editor && h.editor->plugin==&plugin) {
+        h.editor->setVisible(true);
+        h.editor->toFront(true);
+    } else {
+        h.editor.reset();
+        h.editor = std::make_unique<Editor>(plugin);
+    }
     return {};
 }
 
@@ -642,11 +654,12 @@ String LiveEngine::removeMidiBinding(int effect,const String& id) {
 }
 
 String LiveEngine::savePreset(int slot,const String& name) {
-    if (!valid(slot) || name.trim().isEmpty()) return "Choose a slot and enter a name";
+    const auto title = name.trim();
+    if (!valid(slot) || title.isEmpty() || title.length()>48) return "Enter a preset name (1-48 characters)";
     auto patch = impl->working->snapshot();
     XmlElement xml("LIVE_PRESET");
     xml.setAttribute("version",1);
-    xml.setAttribute("name",name.trim());
+    xml.setAttribute("name",title);
     for (auto& e : patch) {
         auto* element = xml.createNewChildElement("effect");
         element->setAttribute("bypass",e.bypass);
@@ -669,7 +682,7 @@ String LiveEngine::savePreset(int slot,const String& name) {
     if (path.getParentDirectory().createDirectory().failed() || !path.replaceWithText(text))
         return "Cannot write " + path.getFullPathName();
     impl->slots[slot] = copy;
-    impl->names[slot] = name.trim();
+    impl->names[slot] = title;
     impl->selected = slot;
     return {};
 }
@@ -987,6 +1000,12 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"2\" name=\"bad\"/>") ||
         host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
         h.testFile.loadFileAsString()!=saved || host.activeSlot()!=0) return 30;
+    if (tested.isNotEmpty()) {
+        const auto malformed = saved.replace("cc=\"11\"","cc=\"120\"");
+        if (malformed==saved || !invalid.getFile().replaceWithText(malformed) ||
+            host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
+            h.testFile.loadFileAsString()!=saved) return 58;
+    }
     if (host.preload(0).isNotEmpty() || host.presetName(0)!="Offline") return 24;
     if (host.removePlugin(0).isNotEmpty() || !host.plugins().empty() || !render()) return 25;
     if (host.savePreset(0,"Dry").isNotEmpty()) return 31;
@@ -1036,6 +1055,11 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         if (host.isMidiLearning(0) || std::none_of(bindings.begin(),bindings.end(),[&](const auto& b) {
             return b.id==tested && b.channel==2 && b.cc==7;
         })) return 55;
+        auto* editor = h.editor.get();
+        if (host.armMidiLearn(0).isNotEmpty() || h.editor.get()!=editor) return 56;
+        editor->closeButtonPressed();
+        h.timerCallback();
+        if (host.isMidiLearning(0) || h.listened) return 57;
         h.editor.reset();
     }
     if (host.setBypass(0,true).isNotEmpty() || host.pluginLatency()!=0 || !render()) return 27;
