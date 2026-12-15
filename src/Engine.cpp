@@ -1,6 +1,7 @@
 #include "Engine.h"
 #include "RealtimeSwitch.h"
 #include "MidiControls.h"
+#include "DelayLine.h"
 #include <utility>
 #include <initializer_list>
 #if JUCE_WINDOWS
@@ -86,7 +87,42 @@ struct Chain {
     std::vector<AudioBuffer<float>> stages;
     AudioBuffer<float> single;
     std::vector<int> ends;
-    bool parallel = false;
+    bool parallel = false, compensate = false;
+    std::array<int,maxEffects> preparedLatency{};
+    std::array<live::DelayLine,maxEffects> drySide;
+    std::array<std::array<live::DelayLine,2>,maxEffects> returns;
+    std::atomic<bool> compensationStale{false};
+    size_t delayFloats = 0;
+    std::atomic<int> cachedLatency{0};
+    static constexpr size_t maxPerChain = 256*1024, maxPool = 4*1024*1024;
+
+    static int declared(const Node& n) {
+        return n.effect.bypass ? 0 : std::max(0,n.plugin->getLatencySamples());
+    }
+    bool prepareCompensation(size_t available) {
+        if (!compensate || ends.size()<2) return true;
+        std::array<int64,maxEffects> path{};
+        int64 longest = 0, count = 0;
+        using M = LiveEngine::RouteMode;
+        for (int i=0;i<int(nodes.size());++i) {
+            const auto index = size_t(i);
+            const auto& node = nodes[index];
+            const int source = routeSource(i,node.effect.source);
+            preparedLatency[index] = declared(node);
+            path[index] = (source>=0 ? path[size_t(source)] : 0) + preparedLatency[index];
+            longest = std::max(longest,path[index]);
+            if (node.effect.mode==M::left || node.effect.mode==M::right) count += preparedLatency[index];
+        }
+        for (auto i : ends) count += 2*(longest-path[size_t(i)]);
+        if (count>int64(std::min(available,maxPerChain))) return false;
+        delayFloats = size_t(count);
+        for (size_t i=0;i<nodes.size();++i)
+            if (nodes[i].effect.mode==M::left || nodes[i].effect.mode==M::right)
+                drySide[i].prepare(preparedLatency[i]);
+        for (auto i : ends)
+            for (auto& line : returns[size_t(i)]) line.prepare(int(longest-path[size_t(i)]));
+        return true;
+    }
     double rate = 0;
     int block = 0;
     // Message thread holds ownership. Pending, playing and fading pointers
@@ -105,6 +141,14 @@ struct Chain {
             total = std::max(total,path[size_t(i)]);
         }
         return static_cast<int>(std::min<int64>(total, 0x7fffffff));
+    }
+    void pollDeclaredLatency() {
+        cachedLatency.store(latency(),std::memory_order_relaxed);
+        if (!compensate || ends.size()<2 || compensationStale.load(std::memory_order_relaxed)) return;
+        for (size_t i=0;i<nodes.size();++i) if (declared(nodes[i])!=preparedLatency[i]) {
+            compensationStale.store(true,std::memory_order_relaxed);
+            break;
+        }
     }
     Patch snapshot() const {
         Patch p;
@@ -176,6 +220,7 @@ struct Chain {
             for (auto& node : nodes) ready = renderNode(node,buffer,frames) && ready;
             return ready;
         }
+        const bool align = compensate && ends.size()>1 && !compensationStale.load(std::memory_order_relaxed);
         for (int i=0;i<int(nodes.size());++i) {
             auto& node = nodes[size_t(i)];
             const int input = routeSource(i,node.effect.source);
@@ -183,12 +228,19 @@ struct Chain {
             auto& out = stages[size_t(i)];
             for (int c=0;c<2;++c) out.copyFrom(c,0,source,c,0,frames);
             ready = renderNode(node,out,frames) && ready;
+            if (align) {
+                using M = LiveEngine::RouteMode;
+                if (node.effect.mode==M::left || node.effect.mode==M::right)
+                    drySide[size_t(i)].process(out.getWritePointer(node.effect.mode==M::left ? 1 : 0),frames);
+            }
         }
         if (ends.size()==1) {
             for (int c=0;c<2;++c) buffer.copyFrom(c,0,stages[size_t(ends.front())],c,0,frames);
         } else {
             // Equal-gain average keeps duplicated unity paths at unity instead of adding +6 dB.
             const auto gain = 1.f/float(ends.size());
+            if (align) for (int i : ends) for (int c=0;c<2;++c)
+                returns[size_t(i)][size_t(c)].process(stages[size_t(i)].getWritePointer(c),frames);
             for (int c=0;c<2;++c) {
                 buffer.clear(c,0,frames);
                 for (int i : ends) buffer.addFrom(c,0,stages[size_t(i)],c,0,frames,gain);
@@ -335,7 +387,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     bool fresh(const Chain* c) const {
         return c && c->rate == rate.load() && c->block == block.load();
     }
-    Chain* make(Patch patch, String& error) {
+    Chain* make(Patch patch, String& error, bool compensate = false) {
         auto chain = std::make_unique<Chain>();
         chain->id = ++nextChainId;
         chain->rate = rate.load();
@@ -355,7 +407,15 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             chain->nodes.push_back({std::move(e),std::move(p)});
         }
         chain->prepareRouting();
+        chain->compensate = compensate;
         chain->restoreMappedValues();
+        size_t used = 0;
+        for (const auto& old : pool) used += old->delayFloats;
+        if (!chain->prepareCompensation(Chain::maxPool-std::min(used,Chain::maxPool))) {
+            error = "Delay compensation buffer limit. Disable PDC or restart with fewer preloaded presets.";
+            return nullptr;
+        }
+        chain->pollDeclaredLatency();
         pool.push_back(std::move(chain));
         return pool.back().get();
     }
@@ -365,6 +425,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         // Editors are tied to the exact processor, never a rack index.
         if (working!=target) editors.clear();
         if (valid(slot)) target->restoreMappedValues();
+        target->pollDeclaredLatency();
         working = target;
         ++chainSerial;
         selected = slot;
@@ -373,7 +434,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     }
     String replace(Patch patch) {
         String error;
-        if (auto* c = make(std::move(patch),error)) select(c,-1);
+        if (auto* c = make(std::move(patch),error,working->compensate)) select(c,-1);
         return error;
     }
     void stopListening() {
@@ -471,6 +532,8 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             }
         }
         pollMidiControls();
+        for (auto& chain : pool)
+            if (chain.get()==working || chain->pins.load()!=0) chain->pollDeclaredLatency();
         std::erase_if(pool,[this](const auto& c) {
             return c.get()!=working && c->pins.load()==0 &&
                    std::find(slots.begin(),slots.end(),c.get())==slots.end();
@@ -546,7 +609,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                         current = p;
                     } else {
                         incoming = p;
-                        envelope.begin(incoming->latency(),rate.load());
+                        envelope.begin(incoming->cachedLatency.load(std::memory_order_relaxed),rate.load());
                     }
                 }
             }
@@ -651,7 +714,22 @@ int LiveEngine::activeSlot() const { return impl->selected; }
 bool LiveEngine::chainApplied() const {
     return impl->renderedChain.load(std::memory_order_relaxed)==impl->working->id;
 }
-String LiveEngine::status() const { return impl->notice; }
+String LiveEngine::status() const {
+    if (impl->working->compensationStale.load(std::memory_order_relaxed))
+        return "PDC paused: VST latency changed. Open the PDC menu to refresh or turn it off.";
+    return impl->notice;
+}
+bool LiveEngine::delayCompensation() const { return impl->working->compensate; }
+bool LiveEngine::delayCompensationNeedsRefresh() const {
+    return impl->working->compensationStale.load(std::memory_order_relaxed);
+}
+String LiveEngine::setDelayCompensation(bool enabled) {
+    auto& h = *impl;
+    if (enabled==h.working->compensate && !delayCompensationNeedsRefresh()) return {};
+    String error;
+    if (auto* c = h.make(h.working->snapshot(),error,enabled)) h.select(c,-1);
+    return error;
+}
 String LiveEngine::presetName(int slot) const { return valid(slot) ? impl->names[slot] : String(); }
 bool LiveEngine::ready(int slot) const { return valid(slot) && impl->fresh(impl->slots[slot]); }
 std::vector<LiveEngine::PluginInfo> LiveEngine::plugins() const {
@@ -824,13 +902,15 @@ String LiveEngine::savePreset(int slot,const String& name) {
     const bool routed = std::any_of(patch.begin(),patch.end(),[](const auto& fx) {
         return fx.source!=previousEffect || fx.mode!=RouteMode::stereo;
     });
-    xml.setAttribute("version",routed ? 2 : 1);
+    const bool compensate = impl->working->compensate;
+    xml.setAttribute("version",compensate ? 3 : routed ? 2 : 1);
+    if (compensate) xml.setAttribute("pdc",1);
     xml.setAttribute("name",title);
     for (auto& e : patch) {
         auto* element = xml.createNewChildElement("effect");
         element->setAttribute("bypass",e.bypass);
         element->setAttribute("state",e.state.toBase64Encoding());
-        if (routed) {
+        if (routed || compensate) {
             element->setAttribute("source",e.source);
             element->setAttribute("route",int(e.mode));
         }
@@ -844,7 +924,7 @@ String LiveEngine::savePreset(int slot,const String& name) {
         }
     }
     String error;
-    auto* copy = impl->make(std::move(patch),error);
+    auto* copy = impl->make(std::move(patch),error,compensate);
     if (!copy) return error;
     auto path = impl->pathFor(slot);
     auto text = xml.toString();
@@ -858,15 +938,18 @@ String LiveEngine::savePreset(int slot,const String& name) {
 }
 namespace {
 // Read and validate the entire snapshot before instantiating native code.
-String readSnapshot(const File& path, Patch& patch, String& name, String& text, bool requirePlugin = true) {
+String readSnapshot(const File& path, Patch& patch, String& name, String& text, bool requirePlugin = true, bool* compensation = nullptr) {
     if (!path.existsAsFile()) return "Preset file not found";
     if (path.getSize() > 64*1024*1024) return "Preset exceeds 64 MiB";
     text = path.loadFileAsString();
     if (text.containsIgnoreCase("<!DOCTYPE") || text.containsIgnoreCase("<!ENTITY"))
         return "Unsupported preset XML";
     auto xml = parseXML(text);
-    if (!xml || !xml->hasTagName("LIVE_PRESET") || (!xml->compareAttribute("version","1") && !xml->compareAttribute("version","2")))
+    if (!xml || !xml->hasTagName("LIVE_PRESET") || (!xml->compareAttribute("version","1") && !xml->compareAttribute("version","2") && !xml->compareAttribute("version","3")))
         return "Invalid preset or unsupported version";
+    const bool pdc = xml->compareAttribute("version","3");
+    if (pdc ? !xml->compareAttribute("pdc","1") : xml->hasAttribute("pdc")) return "Invalid PDC setting";
+    if (compensation) *compensation = pdc;
     name = xml->getStringAttribute("name").trim();
     if (name.isEmpty() || name.length()>48) return "Invalid preset name";
     for (auto* child : xml->getChildIterator()) {
@@ -880,7 +963,7 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
             e.desc.fileOrIdentifier.startsWith("\\\\") || e.desc.fileOrIdentifier.startsWith("//") ||
             !File(e.desc.fileOrIdentifier).hasFileExtension("vst3") ||
             (requirePlugin && !File(e.desc.fileOrIdentifier).exists())) return "Missing or invalid VST3 in preset";
-        if (xml->compareAttribute("version","2")) {
+        if (pdc || xml->compareAttribute("version","2")) {
             const auto source = child->getStringAttribute("source");
             const auto route = child->getStringAttribute("route");
             if (!decimal(source,LiveEngine::previousEffect,int(patch.size())-1) || !decimal(route,0,3))
@@ -948,9 +1031,10 @@ String LiveEngine::importPreset(int slot, const File& source, bool overwrite) {
     if (path.exists() && !overwrite) return "Confirm replacing the existing slot";
     Patch patch;
     String name, text;
-    if (auto error = readSnapshot(source,patch,name,text); error.isNotEmpty()) return error;
+    bool compensate = false;
+    if (auto error = readSnapshot(source,patch,name,text,true,&compensate); error.isNotEmpty()) return error;
     String error;
-    auto* loaded = impl->make(std::move(patch),error);
+    auto* loaded = impl->make(std::move(patch),error,compensate);
     if (!loaded) return error;
     if (!writeSnapshot(path,text,overwrite)) return "Cannot save imported preset";
     // Never publish from import: a live chain keeps playing until explicit recall.
@@ -964,9 +1048,10 @@ String LiveEngine::preload(int slot) {
     if (!valid(slot)) return "Invalid slot";
     Patch patch;
     String name, text;
-    if (auto error = readSnapshot(impl->pathFor(slot),patch,name,text); error.isNotEmpty()) return error;
+    bool compensate = false;
+    if (auto error = readSnapshot(impl->pathFor(slot),patch,name,text,true,&compensate); error.isNotEmpty()) return error;
     String error;
-    auto* loaded = impl->make(std::move(patch),error);
+    auto* loaded = impl->make(std::move(patch),error,compensate);
     if (!loaded) return error;
     impl->slots[slot] = loaded;
     impl->names[slot] = name;
@@ -1228,7 +1313,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.exportPreset(0,file).isNotEmpty() || file.loadFileAsString()!=saved ||
         host.exportPreset(0,file).isEmpty() || host.importPreset(0,file).isEmpty()) return 29;
     auto* before = h.slots[0];
-    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"3\" name=\"bad\"/>") ||
+    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"4\" name=\"bad\"/>") ||
         host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
         h.testFile.loadFileAsString()!=saved || host.activeSlot()!=0) return 30;
     if (tested.isNotEmpty()) {
@@ -1330,6 +1415,22 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.openEditor(1).isNotEmpty() || h.editors.size()!=3 || !second->isVisible()) return 71;
     if (!third->getContentComponent()->keyPressed(KeyPress(KeyPress::escapeKey)) || !host.muted()) return 72;
     host.setMuted(false);
+    if (host.delayCompensation() || host.setDelayCompensation(true).isNotEmpty() || !host.delayCompensation()
+        || host.savePreset(0,"PDC").isNotEmpty() || host.preload(0).isNotEmpty() || host.recall(0).isNotEmpty()
+        || !host.delayCompensation() || !render() || host.setDelayCompensation(false).isNotEmpty()
+        || host.delayCompensation() || !render()) return 87;
+    // Verify planning includes the unprocessed channel and both channels of
+    // the fast return, even for a short block and an asymmetric graph.
+    if (host.setDelayCompensation(true).isNotEmpty()) return 88;
+    auto* plan = h.working;
+    plan->nodes[1].plugin->setLatencySamples(128);
+    plan->nodes[2].plugin->setLatencySamples(0);
+    if (!plan->prepareCompensation(1024) || plan->delayFloats!=384
+        || plan->prepareCompensation(383)) return 89;
+    plan->nodes[1].plugin->setLatencySamples(129);
+    h.timerCallback();
+    if (!render() || !host.delayCompensationNeedsRefresh()) return 90;
+    if (host.setDelayCompensation(false).isNotEmpty()) return 91;
     if (host.setSend(-1,2,true).isNotEmpty() || host.plugins()[2].source!=-1 || !h.editors.empty() || !render()) return 66;
     if (host.removePlugin(0).isNotEmpty() || host.plugins()[0].source!=-1 || !render()) return 67;
     h.audioDeviceStopped();
