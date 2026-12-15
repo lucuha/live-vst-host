@@ -93,6 +93,7 @@ struct Chain {
     std::array<std::array<live::DelayLine,2>,maxEffects> returns;
     std::atomic<bool> compensationStale{false};
     size_t delayFloats = 0;
+    std::atomic<int> cachedLatency{0};
     static constexpr size_t maxPerChain = 256*1024, maxPool = 4*1024*1024;
 
     static int declared(const Node& n) {
@@ -140,6 +141,14 @@ struct Chain {
             total = std::max(total,path[size_t(i)]);
         }
         return static_cast<int>(std::min<int64>(total, 0x7fffffff));
+    }
+    void pollDeclaredLatency() {
+        cachedLatency.store(latency(),std::memory_order_relaxed);
+        if (!compensate || ends.size()<2 || compensationStale.load(std::memory_order_relaxed)) return;
+        for (size_t i=0;i<nodes.size();++i) if (declared(nodes[i])!=preparedLatency[i]) {
+            compensationStale.store(true,std::memory_order_relaxed);
+            break;
+        }
     }
     Patch snapshot() const {
         Patch p;
@@ -211,14 +220,7 @@ struct Chain {
             for (auto& node : nodes) ready = renderNode(node,buffer,frames) && ready;
             return ready;
         }
-        bool align = compensate && ends.size()>1 && !compensationStale.load(std::memory_order_relaxed);
-        if (align) {
-            for (size_t i=0;i<nodes.size();++i) if (declared(nodes[i])!=preparedLatency[i]) {
-                compensationStale.store(true,std::memory_order_relaxed);
-                align=false;
-                break;
-            }
-        }
+        const bool align = compensate && ends.size()>1 && !compensationStale.load(std::memory_order_relaxed);
         for (int i=0;i<int(nodes.size());++i) {
             auto& node = nodes[size_t(i)];
             const int input = routeSource(i,node.effect.source);
@@ -413,6 +415,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             error = "Delay compensation buffer limit. Disable PDC or restart with fewer preloaded presets.";
             return nullptr;
         }
+        chain->pollDeclaredLatency();
         pool.push_back(std::move(chain));
         return pool.back().get();
     }
@@ -422,6 +425,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         // Editors are tied to the exact processor, never a rack index.
         if (working!=target) editors.clear();
         if (valid(slot)) target->restoreMappedValues();
+        target->pollDeclaredLatency();
         working = target;
         ++chainSerial;
         selected = slot;
@@ -528,6 +532,8 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             }
         }
         pollMidiControls();
+        for (auto& chain : pool)
+            if (chain.get()==working || chain->pins.load()!=0) chain->pollDeclaredLatency();
         std::erase_if(pool,[this](const auto& c) {
             return c.get()!=working && c->pins.load()==0 &&
                    std::find(slots.begin(),slots.end(),c.get())==slots.end();
@@ -603,7 +609,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                         current = p;
                     } else {
                         incoming = p;
-                        envelope.begin(incoming->latency(),rate.load());
+                        envelope.begin(incoming->cachedLatency.load(std::memory_order_relaxed),rate.load());
                     }
                 }
             }
@@ -1422,6 +1428,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (!plan->prepareCompensation(1024) || plan->delayFloats!=384
         || plan->prepareCompensation(383)) return 89;
     plan->nodes[1].plugin->setLatencySamples(129);
+    h.timerCallback();
     if (!render() || !host.delayCompensationNeedsRefresh()) return 90;
     if (host.setDelayCompensation(false).isNotEmpty()) return 91;
     if (host.setSend(-1,2,true).isNotEmpty() || host.plugins()[2].source!=-1 || !h.editors.empty() || !render()) return 66;
