@@ -1402,6 +1402,12 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         return peak>1.e-7f && !h.incoming && h.current==h.working;
     };
     if (!render()) return 22;
+    host.setEffectMeters(true);
+    if (!render()) return 99;
+    const auto activePeaks = host.takeEffectPeaks(0);
+    if (std::abs(activePeaks.in-.1f)>1.e-4f || activePeaks.out<=0.f
+        || host.takeEffectPeaks(0).in!=0.f) return 100;
+    host.setEffectMeters(false);
     auto targets = host.midiTargets(0);
     auto chosen = std::find_if(targets.begin(),targets.end(),[&](const auto& t) {
         auto* p = hosted(*h.working->nodes[0].plugin,t.id);
