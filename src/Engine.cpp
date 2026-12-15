@@ -240,7 +240,8 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
         if (live::OutputGate::isEnabled(change.before) && autoResume.load() && current && !incoming) {
             savedInput = guitar.load();
             recoveryToken = change.after;
-        } else if (recoveryToken && recoveryToken == change.before && !live::OutputGate::isOnline(change.before)) {
+        } else if (recoveryToken && recoveryToken == change.before && autoResume.load()) {
+            // A second stop can arrive while the same route is waiting for buffers.
             recoveryToken = change.after;
         } else recoveryToken = 0;
     }
@@ -320,11 +321,16 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
             if (incoming) incoming->render(b,n);
             // A stale token cannot undo an Esc/mute between checking and enabling.
             if (recoveryToken) {
-                const auto token = std::exchange(recoveryToken, 0u);
-                if (autoResume.load() && rendered && !incoming && source && channel == savedInput
-                    && ni == inputCount && no == outputCount && no > 0 && output[0]
-                    && (no == 1 || output[1]))
-                    gate.enable(token);
+                const auto state = gate.snapshot();
+                if (state != recoveryToken || !autoResume.load() || channel != savedInput || incoming) {
+                    recoveryToken = 0;
+                } else if (rendered && source && ni == inputCount && no == outputCount && no > 0
+                           && std::all_of(output, output + no, [](const auto* out) { return out != nullptr; })) {
+                    gate.enable(std::exchange(recoveryToken, 0u));
+                }
+                // Some drivers restart before supplying stable buffers. Keep
+                // the same-route grant while waiting, without unmuting or
+                // reviving it after a manual mute or route/chain change.
             }
             const bool silent = !source || !live::OutputGate::isEnabled(gate.snapshot());
             for (int i=0; i<n; ++i) {
@@ -689,6 +695,46 @@ int LiveEngine::runOfflineTest() {
     for (int j=0;j<10000;++j) h.audioDeviceStopped(); // no clock or retry limit
     h.beginRoute(route,0);
     if (!process(.25f) || engine.muted()) return 47;
+    // A restart can deliver empty or incomplete buffers before valid I/O.
+    // Those callbacks must not consume the one-shot recovery grant.
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    const float* missingInput[] = {nullptr,other.data()};
+    float* missingOutput[] = {left.data(),nullptr};
+    const auto fillAndCheckMuted = [&](const float* const* in, int ni, float* const* out, int no) {
+        left.fill(9.f);
+        right.fill(9.f);
+        h.audioDeviceIOCallbackWithContext(in,ni,out,no,frames,{});
+        return engine.muted() && std::all_of(left.begin(),left.end(),[](float v) { return v==0.f; });
+    };
+    if (!fillAndCheckMuted(missingInput,2,output,2)
+        || !fillAndCheckMuted(input,2,missingOutput,2)
+        || !fillAndCheckMuted(input,2,output,1)
+        || !fillAndCheckMuted(input,1,output,2)
+        || !process(.25f) || engine.muted()) return 56;
+
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!fillAndCheckMuted(missingInput,2,output,2)) return 61;
+    h.audioDeviceError("second interruption before valid buffers");
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!process(.25f) || engine.muted()) return 62;
+
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!fillAndCheckMuted(missingInput,2,output,2)) return 57;
+    engine.setMuted(true); // Esc while waiting for complete buffers
+    if (!process(0.f) || !engine.muted()) return 58;
+
+    engine.setMuted(false);
+    h.audioDeviceStopped();
+    h.beginRoute(route,0);
+    if (!fillAndCheckMuted(missingInput,2,output,2)) return 59;
+    engine.setInputChannel(1);
+    engine.setInputChannel(0); // transient edit still invalidates the grant
+    if (!process(0.f) || !engine.muted()) return 60;
+
     for (int i=0;i<8;++i) {
         h.beginRoute(route,0);
         engine.setMuted(false);
