@@ -231,8 +231,8 @@ private:
     TextButton button{"Emergency mute"};
 };
 struct Editor final : DocumentWindow {
-    explicit Editor(AudioPluginInstance& fx,std::function<void()> mute)
-        : DocumentWindow(fx.getName(), Colours::darkgrey, DocumentWindow::closeButton), plugin(&fx) {
+    explicit Editor(AudioPluginInstance& fx,int row,std::function<void()> mute)
+        : DocumentWindow(String(row+1) + "  " + fx.getName(), Colours::darkgrey, DocumentWindow::closeButton), plugin(&fx) {
         setUsingNativeTitleBar(true);
         auto* content = fx.hasEditor() ? fx.createEditorAndMakeActive() : nullptr;
         if (!content) content = new GenericAudioProcessorEditor(fx);
@@ -709,7 +709,7 @@ String LiveEngine::openEditor(int i) {
         editor->setVisible(true);
         editor->toFront(true);
     } else {
-        auto window = std::make_unique<Editor>(plugin,[this] { setMuted(true); });
+        auto window = std::make_unique<Editor>(plugin,i,[this] { setMuted(true); });
         if (auto* display = Desktop::getInstance().getDisplays().getDisplayForRect(window->getBounds())) {
             const int offset = 26*int(h.editors.size()%8);
             const auto bounds = window->getBounds().translated(offset,offset);
