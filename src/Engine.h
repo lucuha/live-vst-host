@@ -14,8 +14,9 @@ public:
     juce::String setRouting(int effect,int source,RouteMode);
     juce::String setSend(int source,int destination,bool enabled);
     juce::String setReturnLevel(int effect, int tenthsDb);
+    juce::String setEffectGain(int effect, bool input, int tenthsDb);
     static constexpr int minReturnLevel = -600, maxReturnLevel = 120;
-    struct PluginInfo { juce::String name; bool bypassed{}; int latency{}; int source{previousEffect}; RouteMode mode{RouteMode::stereo}; bool isReturn{}; int returnLevel{}; };
+    struct PluginInfo { juce::String name; bool bypassed{}; int latency{}; int source{previousEffect}; RouteMode mode{RouteMode::stereo}; bool isReturn{}; int returnLevel{}, inputGain{}, outputGain{}; };
     struct MidiTarget { juce::String id, name; int channel, cc; };
     std::vector<MidiTarget> midiTargets(int effect) const;
     juce::String armMidiLearn(int effect,const juce::String& parameterId = {});
