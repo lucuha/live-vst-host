@@ -70,6 +70,7 @@ struct FxRow final : Component
     {
         label (*this, title, 17, paper);
         label (*this, delay, 13, dim);
+        label (*this, midiState, 13, mint);
         for (auto* b : { &toggle, &edit, &midi, &up, &down, &remove })
             addAndMakeVisible (*b);
         style (remove, key, red);
@@ -83,15 +84,16 @@ struct FxRow final : Component
         up.setBounds (line.removeFromRight (44).reduced (2));
         midi.setBounds (line.removeFromRight (58).reduced (2));
         edit.setBounds (line.removeFromRight (60).reduced (2));
-        title.setBounds (line.removeFromTop (25));
-        delay.setBounds (line);
+        title.setBounds (line.removeFromTop (20));
+        delay.setBounds (line.removeFromTop (15));
+        midiState.setBounds (line);
     }
     void paint (Graphics& g) override
     {
         g.setColour (surface);
         g.fillRoundedRectangle (getLocalBounds().reduced (0, 2).toFloat(), 8);
     }
-    Label title, delay;
+    Label title, delay, midiState;
     TextButton toggle, edit { "Edit" }, midi { "MIDI" }, up { "Up" }, down { "Down" }, remove { "Remove" };
 };
 
@@ -110,6 +112,7 @@ public:
         addAndMakeVisible (board);
         label (board, current, 26, paper);
         label (board, device, 15, dim);
+        label (board, transport, 14, paper);
         label (board, bankTitle, 16, mint);
         label (board, chainTitle, 17, mint);
         label (board, latency, 15, paper);
@@ -202,7 +205,7 @@ public:
         next.onClick();
         if (selected != 8 || ! previous.isEnabled()) return false;
         select (127);
-        if (next.isEnabled() || ! slots.back().getButtonText().startsWith ("PC 127")) return false;
+        if (next.isEnabled() || ! slots.back().getButtonText().contains ("PC 127")) return false;
         select (0);
         if (preset.keyPressed (KeyPress (KeyPress::escapeKey))
             || ! keyPressed (KeyPress (KeyPress::escapeKey))) return false;
@@ -224,7 +227,18 @@ public:
         bankReady[1] = true;
         if (! bankNeedsRefresh()) return false;
         refreshBank();
-        return ! bankNeedsRefresh();
+        if (bankNeedsRefresh()) return false;
+        dialog = new DialogWindow ("Test settings", surface, true, false);
+        dialog->setVisible (true);
+        updateMute();
+        if (!settingsOpen() || mute.isEnabled()) return false;
+        toggleMute();
+        if (!engine.muted()) return false;
+        dialog->setVisible (false);
+        updateMute();
+        const auto ok = !settingsOpen() && mute.isEnabled();
+        dialog.deleteAndZero();
+        return ok;
     }
 
     void start()
@@ -249,13 +263,14 @@ public:
     {
         board.setBounds (getLocalBounds());
         auto area = getLocalBounds().reduced (20, 12);
-        auto head = area.removeFromTop (60);
+        auto head = area.removeFromTop (74);
         mute.setBounds (head.removeFromRight (166).reduced (4));
         settings.setBounds (head.removeFromRight (132).reduced (4));
         auto meters = head.removeFromRight (jmin (270, head.getWidth() / 2)).reduced (10, 4);
         inMeter.setBounds (meters.removeFromTop (26));
         outMeter.setBounds (meters);
-        current.setBounds (head.removeFromTop (36));
+        current.setBounds (head.removeFromTop (28));
+        transport.setBounds (head.removeFromTop (20));
         device.setBounds (head);
         area.removeFromTop (10);
         statusLine.setBounds (area.removeFromBottom (34));
@@ -354,7 +369,8 @@ private:
 
     void openSettings()
     {
-        if (dialog != nullptr) { dialog->toFront (true); return; }
+        if (dialog != nullptr && dialog->isVisible()) { dialog->toFront (true); return; }
+        dialog.deleteAndZero();
         engine.setMuted (true);
         updateMute();
         DialogWindow::LaunchOptions opts;
@@ -368,11 +384,13 @@ private:
         selector->setSize (600, 540);
         opts.content.setOwned (selector);
         dialog = opts.launchAsync();
+        updateMute();
         report ({}, "Output muted for setup. Select MIDI inputs for Program Change and MIDI Learn, then unmute manually.");
     }
 
     void toggleMute()
     {
+        if (settingsOpen()) return;
         if (engine.muted() && (engine.sampleRate() <= 0 || input.getSelectedId() == 0))
         {
             report ("Choose an audio device and guitar input in Audio + MIDI first.");
@@ -385,9 +403,13 @@ private:
         updateMute();
     }
 
+    bool settingsOpen() const { return dialog != nullptr && dialog->isVisible(); }
+
     void updateMute()
     {
-        mute.setButtonText (engine.muted() ? "MUTED  /  Enable" : "LIVE  /  Mute [Esc]");
+        const bool locked = settingsOpen();
+        mute.setEnabled (! locked);
+        mute.setButtonText (locked ? "MUTED  /  Setup" : engine.muted() ? "MUTED  /  Enable" : "LIVE  /  Mute [Esc]");
         style (mute, engine.muted() ? amber : red, ink);
     }
 
@@ -419,7 +441,9 @@ private:
             const auto name = engine.presetName (slot);
             const bool ready = engine.ready (slot);
             bankReady[(size_t) i] = ready;
-            b.setButtonText (pc (slot) + "    " + (name.isEmpty() ? "Empty" : name)
+            const auto prefix = slot == engine.activeSlot() ? (engine.chainApplied() ? "[On rack]  " : "[Queued]  ")
+                                                             : slot == selected ? "[Selected]  " : "";
+            b.setButtonText (prefix + pc (slot) + "    " + (name.isEmpty() ? "Empty" : name)
                              + (ready ? "  [Ready]" : ""));
             style (b, slot == engine.activeSlot() ? mint : slot == selected ? amber : surface,
                    slot == engine.activeSlot() || slot == selected ? ink : ready ? paper : dim);
@@ -541,13 +565,14 @@ private:
 
     void positionRows()
     {
+        constexpr int rowHeight = 70;
         rack.setSize (jmax (1, viewport.getWidth() - viewport.getScrollBarThickness() - 3),
-                      jmax (1, (int) rows.size() * 62));
+                      jmax (1, (int) rows.size() * rowHeight));
         int y = 0;
         for (auto& row : rows)
         {
-            row->setBounds (0, y, rack.getWidth(), 62);
-            y += 62;
+            row->setBounds (0, y, rack.getWidth(), rowHeight);
+            y += rowHeight;
         }
     }
 
@@ -580,6 +605,7 @@ private:
             row.title.setColour (Label::textColourId, fx.bypassed ? dim : paper);
             row.delay.setText (showLatency.getToggleState() ? String (fx.latency) + " samples" : "VST3",
                                dontSendNotification);
+            row.midiState.setText (engine.midiSummary ((int) i), dontSendNotification);
             row.midi.setButtonText (engine.isMidiLearning ((int) i) ? "Cancel" : "MIDI");
             row.toggle.setButtonText (fx.bypassed ? "Bypass" : "ON");
             style (row.toggle, fx.bypassed ? key : mint, fx.bypassed ? dim : ink);
@@ -634,25 +660,29 @@ private:
         inMeter.update (engine.inputPeak());
         outMeter.update (engine.peak());
         if (messageTicks > 0) --messageTicks;
-        if (++tick % 5 != 1 && lastSlot == engine.activeSlot()) return;
+        const auto applied = engine.chainApplied();
+        if (++tick % 5 != 1 && lastSlot == engine.activeSlot() && lastApplied == applied) return;
         refreshInput();
         refreshChain();
         updateMute();
-        if (lastSlot != engine.activeSlot())
+        if (lastSlot != engine.activeSlot() || lastApplied != applied)
         {
+            lastApplied = applied;
             lastSlot = engine.activeSlot();
             refreshBank();
         }
         // Device changes can invalidate preloaded chains without a preset change.
         if (bankNeedsRefresh()) refreshBank();
-        current.setText (lastSlot >= 0 ? pc (lastSlot) + "   " + engine.presetName (lastSlot)
-                                       : "Live VST Host", dontSendNotification);
         const auto hz = engine.sampleRate();
+        const String chainState = hz <= 0 ? "Offline" : !applied ? "Switching" : engine.muted() ? "On rack" : "Playing";
+        current.setText (lastSlot >= 0 ? chainState + "   " + pc (lastSlot) + "   " + engine.presetName (lastSlot)
+                                       : chainState + "   /   Live chain", dontSendNotification);
+        transport.setText (hz > 0 ? String (hz / 1000.0, 1) + " kHz  /  " + String (engine.blockSize()) + " smp"
+                                  : "Rate and buffer unavailable", dontSendNotification);
         const int cpu = roundToInt (engine.deviceManager().getCpuUsage() * 100);
         device.setColour (Label::textColourId, cpu >= 85 ? amber : dim);
         device.setText (hz > 0 ? engine.deviceManager().getCurrentAudioDeviceType() + "  /  "
-                        + String (hz / 1000.0, 1) + " kHz  /  " + String (engine.blockSize())
-                        + " smp  /  CPU " + String (cpu) + "%" : "Audio offline", dontSendNotification);
+                        + "CPU " + String (cpu) + "%" : "Audio offline", dontSendNotification);
         latency.setText (estimate (engine.deviceLatency(), engine.pluginLatency(), hz), dontSendNotification);
         if (messageTicks == 0)
         {
@@ -669,7 +699,7 @@ private:
     Viewport viewport;
     std::vector<std::unique_ptr<FxRow>> rows;
     std::array<TextButton, 8> slots;
-    Label current, device, statusLine, chainTitle, empty, bankTitle, latency, slotTitle;
+    Label current, transport, device, statusLine, chainTitle, empty, bankTitle, latency, slotTitle;
     Meter inMeter { "IN" }, outMeter { "OUT" };
     TextButton previous { "<" }, next { ">" }, settings { "Audio + MIDI" }, mute,
                add { "+  Add VST3" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };
@@ -681,7 +711,7 @@ private:
     StringArray lastInputs;
     int selected = 0, lastSlot = -2, messageTicks = 0;
     unsigned tick = 0;
-    bool hover = false;
+    bool hover = false, lastApplied = false;
     std::array<bool, 8> bankReady{};
     TextButton importButton { "Import XML" }, exportButton { "Export XML" };
     std::unique_ptr<FileChooser> chooser;
