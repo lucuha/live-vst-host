@@ -1,5 +1,6 @@
 #include "../src/RealtimeSwitch.h"
 #include "../src/MidiControls.h"
+#include "../src/DelayLine.h"
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -8,6 +9,20 @@ static void check(bool result) {
     if (!result) { std::cerr << "Live switch test failed\n"; std::exit(1); }
 }
 int main() {
+    for (int delay : {0,1,128,1024}) {
+        live::DelayLine line;
+        line.prepare(delay);
+        std::array<float,2060> fast{}, slow{};
+        fast[0] = 1.f;
+        slow[std::size_t(delay)] = 1.f;
+        int start = 0;
+        for (int n : {7,121,129,1024,779}) {
+            line.process(fast.data()+start,n);
+            start += n;
+        }
+        for (int j=0;j<int(fast.size());++j)
+            check(.5f*(fast[std::size_t(j)]+slow[std::size_t(j)])==(j==delay ? 1.f : 0.f));
+    }
     live::MidiControls midi;
     const int key = midi.key(3,11), other = midi.key(16,119);
     check(key>=0 && other==midi.keyCount-1 && midi.key(1,120)<0 && midi.key(0,11)<0);
