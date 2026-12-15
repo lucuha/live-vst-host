@@ -70,29 +70,33 @@ struct FxRow final : Component
     {
         label (*this, title, 17, paper);
         label (*this, delay, 13, dim);
-        for (auto* b : { &toggle, &edit, &midi, &up, &down, &remove })
+        label (*this, midiState, 13, mint);
+        for (auto* b : { &toggle, &edit, &midi, &route, &up, &down, &remove })
             addAndMakeVisible (*b);
         style (remove, key, red);
     }
     void resized() override
     {
         auto line = getLocalBounds().reduced (8, 6);
-        toggle.setBounds (line.removeFromLeft (74).reduced (2));
-        remove.setBounds (line.removeFromRight (68).reduced (2));
-        down.setBounds (line.removeFromRight (56).reduced (2));
-        up.setBounds (line.removeFromRight (44).reduced (2));
-        midi.setBounds (line.removeFromRight (58).reduced (2));
-        edit.setBounds (line.removeFromRight (60).reduced (2));
-        title.setBounds (line.removeFromTop (25));
-        delay.setBounds (line);
+        auto controls = line.removeFromBottom (29);
+        toggle.setBounds (controls.removeFromLeft (74).reduced (2));
+        remove.setBounds (controls.removeFromRight (68).reduced (2));
+        down.setBounds (controls.removeFromRight (56).reduced (2));
+        up.setBounds (controls.removeFromRight (44).reduced (2));
+        route.setBounds (controls.removeFromRight (56).reduced (2));
+        midi.setBounds (controls.removeFromRight (58).reduced (2));
+        edit.setBounds (controls.removeFromRight (60).reduced (2));
+        title.setBounds (line.removeFromTop (23));
+        delay.setBounds (line.removeFromTop (19));
+        midiState.setBounds (line);
     }
     void paint (Graphics& g) override
     {
         g.setColour (surface);
         g.fillRoundedRectangle (getLocalBounds().reduced (0, 2).toFloat(), 8);
     }
-    Label title, delay;
-    TextButton toggle, edit { "Edit" }, midi { "MIDI" }, up { "Up" }, down { "Down" }, remove { "Remove" };
+    Label title, delay, midiState;
+    TextButton toggle, edit { "Edit" }, midi { "MIDI" }, route { "Route" }, up { "Up" }, down { "Down" }, remove { "Remove" };
 };
 
 class LivePanel final : public Component, public FileDragAndDropTarget, private Timer
@@ -110,6 +114,7 @@ public:
         addAndMakeVisible (board);
         label (board, current, 26, paper);
         label (board, device, 15, dim);
+        label (board, transport, 14, paper);
         label (board, bankTitle, 16, mint);
         label (board, chainTitle, 17, mint);
         label (board, latency, 15, paper);
@@ -119,7 +124,7 @@ public:
         empty.setJustificationType (Justification::centred);
         empty.setText ("Drop a .vst3 file or bundle here", dontSendNotification);
         chainTitle.setText ("SIGNAL CHAIN", dontSendNotification);
-        for (auto* b : { &previous, &next, &add, &settings, &mute, &save, &load, &prepare })
+        for (auto* b : { &previous, &next, &add, &settings, &mute, &save, &load, &prepare, &inputSend })
             board.addAndMakeVisible (*b);
         board.addAndMakeVisible (viewport);
         board.addAndMakeVisible (input);
@@ -142,11 +147,15 @@ public:
         preset.setInputRestrictions (48);
         // Let Esc bubble up to the panel's emergency mute even while naming a slot.
         preset.setEscapeAndReturnKeysConsumed (false);
+        preset.setTitle ("Name of preset to save");
         preset.setTextToShowWhenEmpty ("Preset name", dim);
+        input.setTitle ("Guitar input channel");
         input.setTextWhenNothingSelected ("No active input");
         input.onChange = [this] { if (input.getSelectedId() > 0) engine.setInputChannel (input.getSelectedId() - 1); };
         showLatency.setToggleState (true, dontSendNotification);
         showLatency.onClick = [this] { latency.setVisible (showLatency.getToggleState()); };
+        previous.setTitle ("Previous preset bank");
+        next.setTitle ("Next preset bank");
         previous.onClick = [this] { select (selected - 8); };
         next.onClick = [this] { select (selected + 8); };
         for (int i = 0; i < 8; ++i)
@@ -156,7 +165,7 @@ public:
             slot.onClick = [this, i]
             {
                 select (selected / 8 * 8 + i);
-                if (instant.getToggleState() && engine.ready (selected)) recall();
+                if (instant.getToggleState()) recallReady (selected);
             };
         }
         board.addAndMakeVisible (importButton);
@@ -170,8 +179,10 @@ public:
             if (report (engine.preload (selected), pc (selected) + " ready for MIDI."))
                 refreshBank();
         };
+        settings.setTitle ("Audio and MIDI setup. Opening it mutes the output.");
         settings.onClick = [this] { openSettings(); };
         mute.onClick = [this] { toggleMute(); };
+        inputSend.onClick = [this] { routingMenu (-1, inputSend); };
         add.onClick = [this] { browse(); };
         select (0);
         refreshChain();
@@ -202,7 +213,7 @@ public:
         next.onClick();
         if (selected != 8 || ! previous.isEnabled()) return false;
         select (127);
-        if (next.isEnabled() || ! slots.back().getButtonText().startsWith ("PC 127")) return false;
+        if (next.isEnabled() || ! slots.back().getButtonText().contains ("PC 127")) return false;
         select (0);
         if (preset.keyPressed (KeyPress (KeyPress::escapeKey))
             || ! keyPressed (KeyPress (KeyPress::escapeKey))) return false;
@@ -221,10 +232,25 @@ public:
         if (input.getSelectedId() != 0) return false;
         if (! keyPressed (KeyPress ('2', ModifierKeys::noModifiers, '2'))
             || ! message.startsWith ("PC 001:")) return false;
+        instant.setToggleState (true, dontSendNotification);
+        slots[3].onClick();
+        if (selected!=3 || !message.contains ("Audio unchanged.")) return false;
+        instant.setToggleState (false, dontSendNotification);
         bankReady[1] = true;
         if (! bankNeedsRefresh()) return false;
         refreshBank();
-        return ! bankNeedsRefresh();
+        if (bankNeedsRefresh()) return false;
+        dialog = new DialogWindow ("Test settings", surface, true, false);
+        dialog->setVisible (true);
+        updateMute();
+        if (!settingsOpen() || mute.isEnabled()) return false;
+        toggleMute();
+        if (!engine.muted()) return false;
+        dialog->setVisible (false);
+        updateMute();
+        const auto ok = !settingsOpen() && mute.isEnabled();
+        dialog.deleteAndZero();
+        return ok;
     }
 
     void start()
@@ -249,13 +275,14 @@ public:
     {
         board.setBounds (getLocalBounds());
         auto area = getLocalBounds().reduced (20, 12);
-        auto head = area.removeFromTop (60);
+        auto head = area.removeFromTop (74);
         mute.setBounds (head.removeFromRight (166).reduced (4));
         settings.setBounds (head.removeFromRight (132).reduced (4));
-        auto meters = head.removeFromRight (jmin (270, head.getWidth() / 2)).reduced (10, 4);
+        auto meters = head.removeFromRight (jmin (220, head.getWidth() / 3)).reduced (10, 4);
         inMeter.setBounds (meters.removeFromTop (26));
         outMeter.setBounds (meters);
-        current.setBounds (head.removeFromTop (36));
+        current.setBounds (head.removeFromTop (28));
+        transport.setBounds (head.removeFromTop (20));
         device.setBounds (head);
         area.removeFromTop (10);
         statusLine.setBounds (area.removeFromBottom (34));
@@ -283,7 +310,8 @@ public:
             slots[(size_t) i].setBounds (left.removeFromTop (left.getHeight() / (8 - i)).reduced (2));
         auto strip = area.removeFromTop (42);
         add.setBounds (strip.removeFromRight (125).reduced (2));
-        chainTitle.setBounds (strip.removeFromLeft (135));
+        chainTitle.setBounds (strip.removeFromLeft (115));
+        inputSend.setBounds (strip.removeFromRight (112).reduced (2));
         input.setBounds (strip.reduced (10, 3));
         area.removeFromTop (4);
         viewport.setBounds (area);
@@ -303,13 +331,7 @@ public:
         const int number = k.getTextCharacter() - '1';
         if (number < 0 || number >= 8) return false;
         const int index = selected / 8 * 8 + number;
-        if (engine.ready (index))
-        {
-            select (index);
-            recall();
-        }
-        else if (engine.presetName (index).isEmpty()) report (pc (index) + ": empty slot.");
-        else report (pc (index) + ": not ready. Select the slot and use Preload first.");
+        recallReady (index);
         return true;
     }
 
@@ -354,7 +376,8 @@ private:
 
     void openSettings()
     {
-        if (dialog != nullptr) { dialog->toFront (true); return; }
+        if (dialog != nullptr && dialog->isVisible()) { dialog->toFront (true); return; }
+        dialog.deleteAndZero();
         engine.setMuted (true);
         updateMute();
         DialogWindow::LaunchOptions opts;
@@ -368,11 +391,13 @@ private:
         selector->setSize (600, 540);
         opts.content.setOwned (selector);
         dialog = opts.launchAsync();
+        updateMute();
         report ({}, "Output muted for setup. Select MIDI inputs for Program Change and MIDI Learn, then unmute manually.");
     }
 
     void toggleMute()
     {
+        if (settingsOpen()) return;
         if (engine.muted() && (engine.sampleRate() <= 0 || input.getSelectedId() == 0))
         {
             report ("Choose an audio device and guitar input in Audio + MIDI first.");
@@ -385,10 +410,15 @@ private:
         updateMute();
     }
 
+    bool settingsOpen() const { return dialog != nullptr && dialog->isVisible(); }
+
     void updateMute()
     {
-        mute.setButtonText (engine.muted() ? "MUTED  /  Enable" : "LIVE  /  Mute [Esc]");
+        const bool locked = settingsOpen();
+        mute.setEnabled (! locked);
+        mute.setButtonText (locked ? "MUTED  /  Setup" : engine.muted() ? "MUTED  /  Enable" : "LIVE  /  Mute [Esc]");
         style (mute, engine.muted() ? amber : red, ink);
+        mute.setTitle (locked ? "Output locked during setup" : engine.muted() ? "Enable audio output" : "Emergency mute");
     }
 
     void select (int slot)
@@ -419,8 +449,10 @@ private:
             const auto name = engine.presetName (slot);
             const bool ready = engine.ready (slot);
             bankReady[(size_t) i] = ready;
-            b.setButtonText (pc (slot) + "    " + (name.isEmpty() ? "Empty" : name)
-                             + (ready ? "  [Ready]" : ""));
+            const auto prefix = slot == engine.activeSlot() ? (engine.chainApplied() ? "[On rack]  " : "[Queued]  ")
+                                                             : slot == selected ? "[Selected]  " : "";
+            b.setButtonText (prefix + pc (slot) + (ready ? "  [Ready]  " : "  ") + (name.isEmpty() ? "Empty" : name));
+            b.setTitle (prefix + pc (slot) + (ready ? ", ready, " : ", ") + (name.isEmpty() ? "empty" : name));
             style (b, slot == engine.activeSlot() ? mint : slot == selected ? amber : surface,
                    slot == engine.activeSlot() || slot == selected ? ink : ready ? paper : dim);
         }
@@ -474,11 +506,16 @@ private:
     void saveSelected()
     {
         const auto name = preset.getText().trim();
+        const auto chain = engine.chainSerial();
         if (name.isEmpty()) { report ("Enter a preset name before saving."); return; }
-        auto finish = [safe = SafePointer<LivePanel> (this), target = selected, name] (int result)
+        auto finish = [safe = SafePointer<LivePanel> (this), target = selected, name, chain] (int result)
         {
-            if (result && safe != nullptr
-                && safe->report (safe->engine.savePreset (target, name), "Saved " + pc (target)))
+            if (!result || !safe) return;
+            if (!safe->engine.isCurrentChain (chain)) {
+                safe->report ("Chain changed. Check the rack and press Save again.");
+                return;
+            }
+            if (safe->report (safe->engine.savePreset (target, name), "Saved " + pc (target)))
                 safe->select (target);
         };
         if (engine.presetName (selected).isEmpty()) { finish (1); return; }
@@ -487,14 +524,72 @@ private:
             "Overwrite", "Cancel", this, ModalCallbackFunction::create (finish));
     }
 
+    void recallReady (int index)
+    {
+        if (engine.ready (index)) { if (selected!=index) select (index); recall(); }
+        else if (engine.presetName (index).isEmpty()) report (pc (index) + ": empty slot. Audio unchanged.");
+        else report (pc (index) + ": not ready. Use Preload first. Audio unchanged.");
+    }
+
     void recall()
     {
-        report (engine.recall (selected), "Recalled " + pc (selected));
+        report (engine.recall (selected), "Switch requested: " + pc (selected));
         refreshBank();
+    }
+
+    void routingMenu (int index, Component& anchor)
+    {
+        using Mode = LiveEngine::RouteMode;
+        const auto fx = engine.plugins();
+        const auto count = (int) fx.size();
+        const auto serial = engine.chainSerial();
+        PopupMenu menu, inputs, modes, sends;
+        const auto name = [&](int i) { return String (i+1) + "  " + fx[(size_t) i].name; };
+        if (index>=0)
+        {
+            const auto& node = fx[(size_t) index];
+            inputs.addItem (1,"Previous (serial)",true,node.source==LiveEngine::previousEffect);
+            inputs.addItem (2,"Host input",true,node.source==LiveEngine::hostInput);
+            for (int i=0; i<index; ++i) inputs.addItem (3+i,name(i),true,node.source==i);
+            menu.addSubMenu ("Input from",inputs);
+            const char* labels[] = {"Stereo","L only (keep R)","R only (keep L)","Swap L/R before VST"};
+            for (int i=0; i<4; ++i) modes.addItem (100+i,labels[i],true,int(node.mode)==i);
+            menu.addSubMenu ("Channel mode",modes);
+        }
+        for (int i=index+1; i<count; ++i)
+        {
+            const auto source = fx[(size_t) i].source==LiveEngine::previousEffect ? i-1 : fx[(size_t) i].source;
+            const auto label = source==index ? name(i) + (index>=0 ? "  >  Reset to Host input" : "  (Host input)")
+                            : name(i) + "  (currently: " + (source<0 ? "Host input" : name(source)) + ")";
+            sends.addItem (200+i,label,source!=index || index>=0,source==index);
+        }
+        if (index<0) menu = std::move(sends);
+        else menu.addSubMenu ("Output sends",sends,index+1<count);
+        if (!menu.getNumItems()) { report ("Add a VST3 first."); return; }
+        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&anchor),
+            [safe = SafePointer<LivePanel> (this),index,serial,fx] (int id)
+            {
+                if (!safe || !safe->engine.isCurrentChain(serial) || id<=0) return;
+                if (id>=200)
+                {
+                    const auto target = id-200;
+                    if (!isPositiveAndBelow(target,(int) fx.size())) return;
+                    const auto input = fx[(size_t) target].source==LiveEngine::previousEffect
+                        ? target-1 : fx[(size_t) target].source;
+                    safe->report (safe->engine.setSend(index,target,input!=index),"Routing changed. Save to keep it.");
+                }
+                else if (index>=0)
+                {
+                    const auto& node = fx[(size_t) index];
+                    safe->report (safe->engine.setRouting(index,id>=100 ? node.source : id-3,
+                        id>=100 ? static_cast<Mode>(id-100) : node.mode),"Routing changed. Save to keep it.");
+                }
+            });
     }
 
     void midiMenu (int index)
     {
+        if (index<0 || !isPositiveAndBelow(index,int(rows.size())) || !rackIsCurrent()) return;
         if (engine.isMidiLearning (index))
         {
             engine.cancelMidiLearn();
@@ -529,6 +624,10 @@ private:
             [safe = SafePointer<LivePanel> (this), index, serial, targets = std::move (targets)] (int id)
             {
                 if (!safe || id==0 || !safe->engine.isCurrentChain (serial)) return;
+                const auto inputs = MidiInput::getAvailableDevices();
+                if ((id==1 || id%2==0) && std::none_of (inputs.begin(),inputs.end(),[&](const auto& d) {
+                    return safe->engine.deviceManager().isMidiInputDeviceEnabled(d.identifier);
+                })) { safe->report ("No MIDI input enabled. Open Setup (mutes) and enable your controller."); return; }
                 if (id==1) { safe->messageTicks = 0; safe->report (safe->engine.armMidiLearn (index)); return; }
                 const auto targetIndex = (id-2)/2;
                 if (id<2 || !isPositiveAndBelow (targetIndex,(int) targets.size())) return;
@@ -541,18 +640,22 @@ private:
 
     void positionRows()
     {
+        constexpr int rowHeight = 104;
         rack.setSize (jmax (1, viewport.getWidth() - viewport.getScrollBarThickness() - 3),
-                      jmax (1, (int) rows.size() * 62));
+                      jmax (1, (int) rows.size() * rowHeight));
         int y = 0;
         for (auto& row : rows)
         {
-            row->setBounds (0, y, rack.getWidth(), 62);
-            y += 62;
+            row->setBounds (0, y, rack.getWidth(), rowHeight);
+            y += rowHeight;
         }
     }
 
+    bool rackIsCurrent() const { return engine.isCurrentChain (rackSerial); }
+
     void refreshChain()
     {
+        rackSerial = engine.chainSerial();
         // Only rebuild on the timer, never destroy a button from its own callback.
         const auto plugins = engine.plugins();
         while (rows.size() > plugins.size()) rows.pop_back();
@@ -561,13 +664,15 @@ private:
             const int index = (int) rows.size();
             auto& row = *rows.emplace_back (std::make_unique<FxRow>());
             rack.addAndMakeVisible (row);
-            row.edit.onClick = [this, index] { report (engine.openEditor (index)); };
-            row.midi.onClick = [this, index] { midiMenu (index); };
-            row.up.onClick = [this, index] { report (engine.movePlugin (index, -1)); };
-            row.down.onClick = [this, index] { report (engine.movePlugin (index, 1)); };
-            row.remove.onClick = [this, index] { report (engine.removePlugin (index)); };
+            row.edit.onClick = [this, index] { if (!rackIsCurrent()) return; report (engine.openEditor (index)); };
+            row.route.onClick = [this, index] { if (!rackIsCurrent()) return; routingMenu (index,rows[(size_t) index]->route); };
+            row.midi.onClick = [this, index] { if (!rackIsCurrent()) return; midiMenu (index); };
+            row.up.onClick = [this, index] { if (!rackIsCurrent()) return; report (engine.movePlugin (index, -1)); };
+            row.down.onClick = [this, index] { if (!rackIsCurrent()) return; report (engine.movePlugin (index, 1)); };
+            row.remove.onClick = [this, index] { if (!rackIsCurrent()) return; report (engine.removePlugin (index)); };
             row.toggle.onClick = [this, index]
             {
+                if (!rackIsCurrent()) return;
                 auto now = engine.plugins();
                 if (index < (int) now.size()) report (engine.setBypass (index, ! now[(size_t) index].bypassed));
             };
@@ -577,9 +682,19 @@ private:
             auto& row = *rows[i];
             const auto& fx = plugins[i];
             row.title.setText (String ((int) i + 1) + "   " + fx.name, dontSendNotification);
+            row.edit.setTitle ("Open effect " + String ((int) i + 1) + " " + fx.name + " editor");
+            row.route.setTitle ("Routing for effect " + String ((int) i + 1) + " " + fx.name);
+            row.midi.setTitle ("MIDI Learn for effect " + String ((int) i + 1) + " " + fx.name);
+            row.remove.setTitle ("Remove effect " + String ((int) i + 1) + " " + fx.name);
+            row.up.setTitle ("Move effect " + String ((int) i + 1) + " " + fx.name + " up");
+            row.down.setTitle ("Move effect " + String ((int) i + 1) + " " + fx.name + " down");
             row.title.setColour (Label::textColourId, fx.bypassed ? dim : paper);
-            row.delay.setText (showLatency.getToggleState() ? String (fx.latency) + " samples" : "VST3",
-                               dontSendNotification);
+            const char* modes[] = {"L/R","L only","R only","Swap"};
+            const auto source = fx.source==LiveEngine::previousEffect ? (i==0 ? "Input" : "Prev")
+                              : fx.source<0 ? "Input" : "#" + String (fx.source+1);
+            row.delay.setText (String(source) + " > " + modes[int(fx.mode)]
+                + (showLatency.getToggleState() ? " / " + String(fx.latency) + " smp" : String()), dontSendNotification);
+            row.midiState.setText (engine.midiSummary ((int) i), dontSendNotification);
             row.midi.setButtonText (engine.isMidiLearning ((int) i) ? "Cancel" : "MIDI");
             row.toggle.setButtonText (fx.bypassed ? "Bypass" : "ON");
             style (row.toggle, fx.bypassed ? key : mint, fx.bypassed ? dim : ink);
@@ -634,32 +749,44 @@ private:
         inMeter.update (engine.inputPeak());
         outMeter.update (engine.peak());
         if (messageTicks > 0) --messageTicks;
-        if (++tick % 5 != 1 && lastSlot == engine.activeSlot()) return;
+        const auto applied = engine.chainApplied();
+        if (++tick % 5 != 1 && lastSlot == engine.activeSlot() && lastApplied == applied && rackIsCurrent()) return;
         refreshInput();
         refreshChain();
         updateMute();
-        if (lastSlot != engine.activeSlot())
+        if (lastSlot != engine.activeSlot() || lastApplied != applied)
         {
+            lastApplied = applied;
             lastSlot = engine.activeSlot();
             refreshBank();
         }
         // Device changes can invalidate preloaded chains without a preset change.
         if (bankNeedsRefresh()) refreshBank();
-        current.setText (lastSlot >= 0 ? pc (lastSlot) + "   " + engine.presetName (lastSlot)
-                                       : "Live VST Host", dontSendNotification);
         const auto hz = engine.sampleRate();
+        const String chainState = hz <= 0 ? "Offline" : !applied ? "Switching" : engine.muted() ? "Muted" : "Live";
+        current.setText (lastSlot >= 0 ? chainState + "  B" + String (lastSlot / 8 + 1) + "  " + pc (lastSlot) + "  " + engine.presetName (lastSlot)
+                                       : chainState + "   /   Live chain", dontSendNotification);
+        transport.setText (hz > 0 ? String (hz / 1000.0, 1) + " kHz  /  " + String (engine.blockSize()) + " smp"
+                                  : "Rate and buffer unavailable", dontSendNotification);
         const int cpu = roundToInt (engine.deviceManager().getCpuUsage() * 100);
         device.setColour (Label::textColourId, cpu >= 85 ? amber : dim);
         device.setText (hz > 0 ? engine.deviceManager().getCurrentAudioDeviceType() + "  /  "
-                        + String (hz / 1000.0, 1) + " kHz  /  " + String (engine.blockSize())
-                        + " smp  /  CPU " + String (cpu) + "%" : "Audio offline", dontSendNotification);
+                        + "CPU " + String (cpu) + "%" : "Audio offline", dontSendNotification);
         latency.setText (estimate (engine.deviceLatency(), engine.pluginLatency(), hz), dontSendNotification);
+        const auto state = engine.status();
+        if (state != lastEngineStatus) {
+            if (state.startsWith ("PC ") || lastEngineStatus.startsWith ("PC ")) messageTicks = 0;
+            lastEngineStatus = state;
+        }
         if (messageTicks == 0)
         {
-            const auto state = engine.status();
             statusLine.setColour (Label::textColourId, state.isEmpty() ? dim : amber);
-            statusLine.setText (state.isEmpty() ? "Preload before playing. Keys 1-8 recall ready slots in this bank. MIDI: PC 0-127; use MIDI buttons to assign CC."
-                                                : state, dontSendNotification);
+            const String hint = hz<=0 ? "Open Setup (mutes) and choose an audio device."
+                              : input.getSelectedId()==0 ? "Choose a guitar input channel."
+                              : settingsOpen() ? "Close Setup before enabling output."
+                              : engine.muted() ? "Output muted. Lower your monitors, then click Enable."
+                              : "Preload before playing. Keys 1-8 recall ready slots. MIDI PC: 0-127.";
+            statusLine.setText (state.isEmpty() ? hint : state, dontSendNotification);
         }
     }
 
@@ -669,20 +796,22 @@ private:
     Viewport viewport;
     std::vector<std::unique_ptr<FxRow>> rows;
     std::array<TextButton, 8> slots;
-    Label current, device, statusLine, chainTitle, empty, bankTitle, latency, slotTitle;
+    Label current, transport, device, statusLine, chainTitle, empty, bankTitle, latency, slotTitle;
     Meter inMeter { "IN" }, outMeter { "OUT" };
-    TextButton previous { "<" }, next { ">" }, settings { "Audio + MIDI" }, mute,
+    TextButton previous { "<" }, next { ">" }, settings { "Setup (mutes)" }, mute,
                add { "+  Add VST3" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };
     ToggleButton autoResume { "Auto-resume" };
     ToggleButton showLatency { "Latency" }, instant { "One-click recall (ready slots)" };
     ComboBox input;
     TextEditor preset;
-    String message;
+    String message, lastEngineStatus;
     StringArray lastInputs;
     int selected = 0, lastSlot = -2, messageTicks = 0;
     unsigned tick = 0;
-    bool hover = false;
+    std::uint64_t rackSerial = 0;
+    bool hover = false, lastApplied = false;
     std::array<bool, 8> bankReady{};
+    TextButton inputSend { "Input sends" };
     TextButton importButton { "Import XML" }, exportButton { "Export XML" };
     std::unique_ptr<FileChooser> chooser;
     SafePointer<DialogWindow> dialog;

@@ -9,11 +9,16 @@
 // WASAPI and ASIO backends. Guitar inputs are indexed among enabled channels.
 class LiveEngine final {
 public:
-    struct PluginInfo { juce::String name; bool bypassed{}; int latency{}; };
+    enum class RouteMode { stereo, left, right, swap };
+    static constexpr int previousEffect = -2, hostInput = -1;
+    juce::String setRouting(int effect,int source,RouteMode);
+    juce::String setSend(int source,int destination,bool enabled);
+    struct PluginInfo { juce::String name; bool bypassed{}; int latency{}; int source{previousEffect}; RouteMode mode{RouteMode::stereo}; };
     struct MidiTarget { juce::String id, name; int channel, cc; };
     std::vector<MidiTarget> midiTargets(int effect) const;
     juce::String armMidiLearn(int effect,const juce::String& parameterId = {});
     juce::String removeMidiBinding(int effect,const juce::String& parameterId);
+    juce::String midiSummary(int effect) const;
     bool isMidiLearning(int effect) const;
     void cancelMidiLearn();
     std::uint64_t chainSerial() const;
@@ -46,6 +51,7 @@ public:
     std::vector<PluginInfo> plugins() const;
     juce::String presetName(int slot) const;
     int activeSlot() const;
+    bool chainApplied() const;
     double sampleRate() const;
     int blockSize() const;
     int deviceLatency() const;
