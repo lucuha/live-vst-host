@@ -65,6 +65,7 @@ struct Effect {
     LiveEngine::RouteMode mode = LiveEngine::RouteMode::stereo;
     int returnLevel = 0; // Tenths of a dB, applied only to parallel returns.
     int inputGain = 0, outputGain = 0;
+    bool simpleEditor = false;
 };
 using Patch = std::vector<Effect>;
 int routeSource(int index,int source) { return source==LiveEngine::previousEffect ? index-1 : source; }
@@ -126,7 +127,6 @@ struct FxGain {
             if (right) right[i]*=g;
         }
     }
-    void finish() { ramp.setCurrentAndTargetValue(target.load(std::memory_order_relaxed)); }
 };
 struct EffectGains { FxGain in, out; };
 struct Chain {
@@ -244,7 +244,7 @@ struct Chain {
         // VST3 getState is a UI-thread call. Only explicit edits and saves
         // snapshot a live processor; MIDI recall never serialises a plug-in.
         for (auto& n : nodes) {
-            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings, n.effect.source, n.effect.mode, n.effect.returnLevel, n.effect.inputGain, n.effect.outputGain});
+            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings, n.effect.source, n.effect.mode, n.effect.returnLevel, n.effect.inputGain, n.effect.outputGain, n.effect.simpleEditor});
             for (auto& binding : p.back().bindings)
                 if (auto* param = hosted(*n.plugin,binding.id))
                     binding.savedValue = jlimit(0.f,1.f,live::finiteOrZero(param->getValue()));
@@ -371,20 +371,45 @@ bool configure(AudioProcessor& fx) {
 }
 class EditorPanel final : public Component, private ComponentListener {
 public:
-    EditorPanel(AudioProcessorEditor* editor, std::function<void()> mute)
-        : content(editor), emergencyMute(std::move(mute)) {
+    EditorPanel(AudioPluginInstance& fx,bool& preferSimple,std::function<void()> mute)
+        : plugin(fx), simplePreference(preferSimple), emergencyMute(std::move(mute)) {
         addAndMakeVisible(button);
-        addAndMakeVisible(*content);
+        addAndMakeVisible(modeButton);
         button.onClick = emergencyMute;
-        content->addComponentListener(this);
-        setSize(std::max(154,content->getWidth()),content->getHeight()+34);
+        modeButton.setTitle("Switch between plug-in UI and parameter list");
+        modeButton.onClick = [this] { switchMode(!simple); };
+        switchMode(simplePreference);
     }
-    ~EditorPanel() override { content->removeComponentListener(this); }
+    ~EditorPanel() override { if (content) content->removeComponentListener(this); }
+    void switchMode(bool useSimple) {
+        if (content && simple==useSimple) return;
+        if (content) content->removeComponentListener(this);
+        content.reset(); // Close the native VST view before creating another editor.
+        if (!useSimple && plugin.hasEditor()) content.reset(plugin.createEditorAndMakeActive());
+        simple = !content;
+        if (simple) content = std::make_unique<GenericAudioProcessorEditor>(plugin);
+        simplePreference = simple;
+        modeButton.setButtonText(simple ? "Use plug-in UI" : "Use parameter list");
+        modeButton.setEnabled(plugin.hasEditor());
+        addAndMakeVisible(*content);
+        content->addComponentListener(this);
+        fitContent();
+        if (auto* window = findParentComponentOfClass<DocumentWindow>())
+            window->setResizable(content->isResizable(),false);
+        resized();
+    }
+    bool showsSimple() const { return simple; }
+    bool canResize() const { return content->isResizable(); }
     void resized() override {
         const ScopedValueSetter<bool> guard(layingOut,true);
         auto area = getLocalBounds();
-        button.setBounds(area.removeFromTop(34).reduced(3));
-        content->setBounds(area);
+        auto toolbar = area.removeFromTop(34);
+        button.setBounds(toolbar.removeFromLeft(toolbar.getWidth()/2).reduced(3));
+        modeButton.setBounds(toolbar.reduced(3));
+        if (content) {
+            if (simple || content->isResizable()) content->setBounds(area);
+            else content->setTopLeftPosition(area.getX(),area.getY());
+        }
     }
     bool keyPressed(const KeyPress& key) override {
         if (key!=KeyPress(KeyPress::escapeKey)) return false;
@@ -392,22 +417,26 @@ public:
         return true;
     }
 private:
-    void componentMovedOrResized(Component&, bool, bool sized) override {
-        if (sized && !layingOut) setSize(std::max(154,content->getWidth()),content->getHeight()+34);
+    void fitContent() {
+        setSize(std::max(285,content->getWidth()),content->getHeight()+34);
     }
-    bool layingOut = false;
+    void componentMovedOrResized(Component&, bool, bool sized) override {
+        if (sized && !layingOut) fitContent();
+    }
+    AudioPluginInstance& plugin;
+    bool& simplePreference;
+    bool layingOut = false, simple = false;
     std::unique_ptr<AudioProcessorEditor> content;
     std::function<void()> emergencyMute;
-    TextButton button{"Emergency mute"};
+    TextButton button{"Emergency mute"}, modeButton;
 };
 struct Editor final : DocumentWindow {
-    explicit Editor(AudioPluginInstance& fx,int row,std::function<void()> mute)
+    explicit Editor(AudioPluginInstance& fx,bool& simple,int row,std::function<void()> mute)
         : DocumentWindow(String(row+1) + "  " + fx.getName(), Colours::darkgrey, DocumentWindow::closeButton), plugin(&fx) {
         setUsingNativeTitleBar(true);
-        auto* content = fx.hasEditor() ? fx.createEditorAndMakeActive() : nullptr;
-        if (!content) content = new GenericAudioProcessorEditor(fx);
-        setResizable(content->isResizable(),false);
-        setContentOwned(new EditorPanel(content,std::move(mute)),true);
+        auto* panel = new EditorPanel(fx,simple,std::move(mute));
+        setResizable(panel->canResize(),false);
+        setContentOwned(panel,true);
         centreWithSize(getWidth(),getHeight());
         setVisible(true);
     }
@@ -972,12 +1001,13 @@ String LiveEngine::openEditor(int i) {
     auto& h = *impl;
     if (i<0 || i>=int(h.working->nodes.size())) return "Select an effect";
     if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
-    auto& plugin = *h.working->nodes[size_t(i)].plugin;
+    auto& node = h.working->nodes[size_t(i)];
+    auto& plugin = *node.plugin;
     if (auto* editor = h.findEditor(&plugin)) {
         editor->setVisible(true);
         editor->toFront(true);
     } else {
-        auto window = std::make_unique<Editor>(plugin,i,[this] { setMuted(true); });
+        auto window = std::make_unique<Editor>(plugin,node.effect.simpleEditor,i,[this] { setMuted(true); });
         if (auto* display = Desktop::getInstance().getDisplays().getDisplayForRect(window->getBounds())) {
             const int offset = 26*int(h.editors.size()%8);
             const auto bounds = window->getBounds().translated(offset,offset);
@@ -1082,7 +1112,7 @@ String LiveEngine::savePreset(int slot,const String& name) {
     });
     const bool compensate = impl->working->compensate;
     const bool levels = std::any_of(patch.begin(),patch.end(),[](const auto& fx) { return fx.returnLevel!=0; });
-    const bool trims = std::any_of(patch.begin(),patch.end(),[](const auto& fx) { return fx.inputGain!=0 || fx.outputGain!=0; });
+    const bool trims = std::any_of(patch.begin(),patch.end(),[](const auto& fx) { return fx.inputGain!=0 || fx.outputGain!=0 || fx.simpleEditor; });
     xml.setAttribute("version",trims ? 5 : levels ? 4 : compensate ? 3 : routed ? 2 : 1);
     if (compensate) xml.setAttribute("pdc",1);
     xml.setAttribute("name",title);
@@ -1097,6 +1127,7 @@ String LiveEngine::savePreset(int slot,const String& name) {
         if (e.returnLevel!=0) element->setAttribute("returnDb10",e.returnLevel);
         if (e.inputGain!=0) element->setAttribute("inDb10",e.inputGain);
         if (e.outputGain!=0) element->setAttribute("outDb10",e.outputGain);
+        if (e.simpleEditor) element->setAttribute("simpleEditor",1);
         element->addChildElement(e.desc.createXml().release());
         for (auto& b : e.bindings) {
             auto* map = element->createNewChildElement("midi");
@@ -1172,6 +1203,10 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
         };
         if (!readTrim("inDb10",e.inputGain) || !readTrim("outDb10",e.outputGain))
             return "Invalid effect gain";
+        if (child->hasAttribute("simpleEditor")) {
+            if (!trims || !child->compareAttribute("simpleEditor","1")) return "Invalid editor preference";
+            e.simpleEditor = true;
+        }
         const auto state = child->getStringAttribute("state");
         if (state.getLargeIntValue() < 0 || state.getLargeIntValue() > state.length() ||
             !e.state.fromBase64Encoding(state) || e.state.toBase64Encoding()!=state)
@@ -1672,6 +1707,16 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     auto* second = h.findEditor(h.working->nodes[1].plugin.get());
     auto* third = h.findEditor(h.working->nodes[2].plugin.get());
     if (!first || !second || !third || !first->isVisible() || !second->isVisible() || !third->isVisible()) return 69;
+    auto& panel = *static_cast<EditorPanel*>(first->getContentComponent());
+    auto& otherPanel = *static_cast<EditorPanel*>(second->getContentComponent());
+    const bool otherMode = otherPanel.showsSimple();
+    panel.switchMode(true);
+    if (!panel.showsSimple() || !h.working->nodes[0].effect.simpleEditor
+        || otherPanel.showsSimple()!=otherMode || h.editors.size()!=3) return 110;
+    if (host.savePreset(126,"Simple UI").isNotEmpty() || host.preload(126).isNotEmpty()
+        || !h.slots[126]->nodes[0].effect.simpleEditor) return 111;
+    panel.switchMode(false);
+    if (first->plugin->hasEditor() && panel.showsSimple()) return 112;
     second->closeButtonPressed();
     if (!first->isVisible() || second->isVisible() || !third->isVisible()) return 70;
     if (host.openEditor(1).isNotEmpty() || h.editors.size()!=3 || !second->isVisible()) return 71;
