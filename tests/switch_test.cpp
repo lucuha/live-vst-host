@@ -1,4 +1,5 @@
 #include "../src/RealtimeSwitch.h"
+#include "../src/MidiControls.h"
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -7,6 +8,27 @@ static void check(bool result) {
     if (!result) { std::cerr << "Live switch test failed\n"; std::exit(1); }
 }
 int main() {
+    live::MidiControls midi;
+    const int key = midi.key(3,11), other = midi.key(16,119);
+    check(key>=0 && other==midi.keyCount-1 && midi.key(1,120)<0 && midi.key(0,11)<0);
+    check(midi.channel(key)==3 && midi.controller(key)==11);
+    midi.receive(3,11,0);
+    check(midi.take(key)==0 && midi.take(key)==-1);
+    midi.receive(3,11,127);
+    midi.stop();
+    check(midi.take(key)==-1);
+    midi.waitForKnob();
+    midi.receive(16,119,127);
+    check(midi.learnedKey()<0);
+    midi.waitForCc();
+    midi.receive(1,123,0);
+    midi.receive(16,119,33);
+    midi.receive(3,11,99);
+    check(midi.learnedKey()==other && midi.take(other)==-1);
+    midi.stop();
+    midi.receive(3,11,16);
+    midi.receive(3,11,127);
+    check(midi.take(key)==127 && midi.take(other)==-1);
     for (int rate : {44100,48000,88200,96000,176400,192000}) {
         for (int latency : {0,1,17,513,4096}) {
             live::SwitchEnvelope e;

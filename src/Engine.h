@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -9,6 +10,14 @@
 class LiveEngine final {
 public:
     struct PluginInfo { juce::String name; bool bypassed{}; int latency{}; };
+    struct MidiTarget { juce::String id, name; int channel, cc; };
+    std::vector<MidiTarget> midiTargets(int effect) const;
+    juce::String armMidiLearn(int effect,const juce::String& parameterId = {});
+    juce::String removeMidiBinding(int effect,const juce::String& parameterId);
+    bool isMidiLearning(int effect) const;
+    void cancelMidiLearn();
+    std::uint64_t chainSerial() const;
+    bool isCurrentChain(std::uint64_t) const;
     static int runOfflineTest();
     static int runPluginTest(const juce::File& trustedPlugin);
     LiveEngine();
@@ -45,6 +54,7 @@ public:
     float peak() const;
     juce::String status() const;
 private:
+    juce::String detachPresetForEditing();
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

@@ -70,7 +70,7 @@ struct FxRow final : Component
     {
         label (*this, title, 17, paper);
         label (*this, delay, 13, dim);
-        for (auto* b : { &toggle, &edit, &up, &down, &remove })
+        for (auto* b : { &toggle, &edit, &midi, &up, &down, &remove })
             addAndMakeVisible (*b);
         style (remove, key, red);
     }
@@ -81,6 +81,7 @@ struct FxRow final : Component
         remove.setBounds (line.removeFromRight (68).reduced (2));
         down.setBounds (line.removeFromRight (56).reduced (2));
         up.setBounds (line.removeFromRight (44).reduced (2));
+        midi.setBounds (line.removeFromRight (58).reduced (2));
         edit.setBounds (line.removeFromRight (60).reduced (2));
         title.setBounds (line.removeFromTop (25));
         delay.setBounds (line);
@@ -91,7 +92,7 @@ struct FxRow final : Component
         g.fillRoundedRectangle (getLocalBounds().reduced (0, 2).toFloat(), 8);
     }
     Label title, delay;
-    TextButton toggle, edit { "Edit" }, up { "Up" }, down { "Down" }, remove { "Remove" };
+    TextButton toggle, edit { "Edit" }, midi { "MIDI" }, up { "Up" }, down { "Down" }, remove { "Remove" };
 };
 
 class LivePanel final : public Component, public FileDragAndDropTarget, private Timer
@@ -367,7 +368,7 @@ private:
         selector->setSize (600, 540);
         opts.content.setOwned (selector);
         dialog = opts.launchAsync();
-        report ({}, "Output muted for setup. Select MIDI inputs for Program Change, then unmute manually.");
+        report ({}, "Output muted for setup. Select MIDI inputs for Program Change and MIDI Learn, then unmute manually.");
     }
 
     void toggleMute()
@@ -492,6 +493,52 @@ private:
         refreshBank();
     }
 
+    void midiMenu (int index)
+    {
+        if (engine.isMidiLearning (index))
+        {
+            engine.cancelMidiLearn();
+            report ({}, "MIDI Learn cancelled.");
+            return;
+        }
+        const auto serial = engine.chainSerial();
+        auto targets = engine.midiTargets (index);
+        PopupMenu menu, choose, remove;
+        if (targets.empty())
+        {
+            report ("This effect has no automatable VST3 parameters.");
+            return;
+        }
+        menu.addItem (1, "Learn by turning a plug-in knob");
+        bool hasMapping = false;
+        for (int i = 0; i < (int) targets.size(); ++i)
+        {
+            const auto& target = targets[(size_t) i];
+            const auto label = target.channel<0 ? target.name
+                : target.name + "  [CH " + String (target.channel) + " / CC " + String (target.cc) + "]";
+            choose.addItem (2+i*2, label);
+            if (target.channel>=0)
+            {
+                remove.addItem (3+i*2, label);
+                hasMapping = true;
+            }
+        }
+        menu.addSubMenu ("Choose parameter instead", choose);
+        menu.addSubMenu ("Remove assignment", remove, hasMapping);
+        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&rows[(size_t) index]->midi),
+            [safe = SafePointer<LivePanel> (this), index, serial, targets = std::move (targets)] (int id)
+            {
+                if (!safe || id==0 || !safe->engine.isCurrentChain (serial)) return;
+                if (id==1) { safe->messageTicks = 0; safe->report (safe->engine.armMidiLearn (index)); return; }
+                const auto targetIndex = (id-2)/2;
+                if (id<2 || !isPositiveAndBelow (targetIndex,(int) targets.size())) return;
+                const auto& param = targets[(size_t) targetIndex].id;
+                safe->messageTicks = 0;
+                safe->report (id%2 ? safe->engine.removeMidiBinding (index,param)
+                                    : safe->engine.armMidiLearn (index,param));
+            });
+    }
+
     void positionRows()
     {
         rack.setSize (jmax (1, viewport.getWidth() - viewport.getScrollBarThickness() - 3),
@@ -515,6 +562,7 @@ private:
             auto& row = *rows.emplace_back (std::make_unique<FxRow>());
             rack.addAndMakeVisible (row);
             row.edit.onClick = [this, index] { report (engine.openEditor (index)); };
+            row.midi.onClick = [this, index] { midiMenu (index); };
             row.up.onClick = [this, index] { report (engine.movePlugin (index, -1)); };
             row.down.onClick = [this, index] { report (engine.movePlugin (index, 1)); };
             row.remove.onClick = [this, index] { report (engine.removePlugin (index)); };
@@ -532,6 +580,7 @@ private:
             row.title.setColour (Label::textColourId, fx.bypassed ? dim : paper);
             row.delay.setText (showLatency.getToggleState() ? String (fx.latency) + " samples" : "VST3",
                                dontSendNotification);
+            row.midi.setButtonText (engine.isMidiLearning ((int) i) ? "Cancel" : "MIDI");
             row.toggle.setButtonText (fx.bypassed ? "Bypass" : "ON");
             style (row.toggle, fx.bypassed ? key : mint, fx.bypassed ? dim : ink);
             row.up.setEnabled (i != 0);
@@ -609,7 +658,7 @@ private:
         {
             const auto state = engine.status();
             statusLine.setColour (Label::textColourId, state.isEmpty() ? dim : amber);
-            statusLine.setText (state.isEmpty() ? "Preload before playing. Keys 1-8 recall ready slots in this bank. MIDI: PC 0-127."
+            statusLine.setText (state.isEmpty() ? "Preload before playing. Keys 1-8 recall ready slots in this bank. MIDI: PC 0-127; use MIDI buttons to assign CC."
                                                 : state, dontSendNotification);
         }
     }
