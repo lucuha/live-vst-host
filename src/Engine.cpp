@@ -950,14 +950,14 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     auto targets = host.midiTargets(0);
     auto chosen = std::find_if(targets.begin(),targets.end(),[&](const auto& t) {
         auto* p = hosted(*h.working->nodes[0].plugin,t.id);
-        return p && !p->isDiscrete() && t.name.containsIgnoreCase("Mix");
+        return p && t.name.containsIgnoreCase("Mix");
     });
     if (chosen==targets.end())
         chosen = std::find_if(targets.begin(),targets.end(),[&](const auto& t) {
             auto* p = hosted(*h.working->nodes[0].plugin,t.id);
-            return p && !p->isDiscrete();
+            return p != nullptr;
         });
-    // Run MIDI integration on an automatable continuous parameter when available.
+    // Run MIDI integration on an automatable parameter when available.
     String tested;
     if (chosen!=targets.end()) {
         tested = chosen->id;
@@ -974,7 +974,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,32));
         h.timerCallback();
-        if (std::abs(p->getValue()-32.f/127.f)>1.e-6f || !render()) return 43;
+        if (std::abs(p->getValue()-midiValue(*p,32))>1.e-6f || !render()) return 43;
     } else if (trustedPlugin.getFileName()=="Aurora Ensemble.vst3") return 51;
     if (host.savePreset(0,"Offline").isNotEmpty() || !host.ready(0)) return 23;
     TemporaryFile backup(".xml"), invalid(".xml");
@@ -999,14 +999,14 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.activeSlot()!=0 || host.plugins().size()!=1 || !render()) return 26;
     if (tested.isNotEmpty()) {
         auto* p = hosted(*h.working->nodes[0].plugin,tested);
-        if (!p || std::abs(p->getValue()-32.f/127.f)>1.e-6f) return 44;
+        if (!p || std::abs(p->getValue()-midiValue(*p,32))>1.e-6f) return 44;
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,64));
         h.timerCallback();
-        if (std::abs(p->getValue()-64.f/127.f)>1.e-6f) return 45;
+        if (std::abs(p->getValue()-midiValue(*p,64))>1.e-6f) return 45;
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
         h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,0));
         h.timerCallback();
-        if (std::abs(p->getValue()-32.f/127.f)>1.e-6f) return 46;
+        if (std::abs(p->getValue()-midiValue(*p,32))>1.e-6f) return 46;
         if (host.armMidiLearn(0,tested).isNotEmpty()) return 47;
         host.setMuted(true);
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(1,13,127));
@@ -1019,7 +1019,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         host.setMuted(false);
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
         h.timerCallback();
-        if (std::abs(p->getValue()-32.f/127.f)>1.e-6f) return 50;
+        if (std::abs(p->getValue()-midiValue(*p,32))>1.e-6f) return 50;
     }
     if (tested.isNotEmpty() && chosen->name.containsIgnoreCase("Mix")) {
         // Native VST3 beginEdit/performEdit forwarding can be tested without
