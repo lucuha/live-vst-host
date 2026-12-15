@@ -1,5 +1,6 @@
 #include "Engine.h"
 #include "RealtimeSwitch.h"
+#include "MidiControls.h"
 #include <utility>
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
@@ -30,10 +31,34 @@ struct Route {
     bool operator==(const Route&) const = default;
 };
 
+constexpr size_t maxMidiBindings = 64;
+struct MidiBinding {
+    String id;
+    int key;
+    float savedValue;
+};
+HostedAudioProcessorParameter* hosted(AudioPluginInstance& plugin, const String& id) {
+    for (auto* parameter : plugin.getParameters())
+        if (auto* p = dynamic_cast<HostedAudioProcessorParameter*>(parameter);
+            p && p->isAutomatable() && p->getParameterID()==id)
+            return p;
+    return nullptr;
+}
+float midiValue(const AudioProcessorParameter& p, int value) {
+    const auto normal = float(value)/127.f;
+    const int intervals = p.isDiscrete() ? p.getNumSteps()-1 : 0;
+    return intervals>0 ? std::round(normal*intervals)/intervals : normal;
+}
+bool decimal(const String& value, int low, int high) {
+    const int n = value.getIntValue();
+    return n>=low && n<=high && value==String(n);
+}
+
 struct Effect {
     PluginDescription desc;
     MemoryBlock state;
     bool bypass = false;
+    std::vector<MidiBinding> bindings;
 };
 using Patch = std::vector<Effect>;
 struct Node {
@@ -61,10 +86,19 @@ struct Chain {
         // VST3 getState is a UI-thread call. Only explicit edits and saves
         // snapshot a live processor; MIDI recall never serialises a plug-in.
         for (auto& n : nodes) {
-            p.push_back({n.effect.desc, {}, n.effect.bypass});
+            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings});
+            for (auto& binding : p.back().bindings)
+                if (auto* param = hosted(*n.plugin,binding.id))
+                    binding.savedValue = jlimit(0.f,1.f,live::finiteOrZero(param->getValue()));
             n.plugin->getStateInformation(p.back().state);
         }
         return p;
+    }
+    void restoreMappedValues() {
+        for (auto& node : nodes)
+            for (auto& binding : node.effect.bindings)
+                if (auto* param = hosted(*node.plugin,binding.id); param && param->getValue()!=binding.savedValue)
+                    param->setValueNotifyingHost(binding.savedValue);
     }
     bool render(AudioBuffer<float>& buffer, int frames) {
         bool ready = true;
@@ -122,7 +156,7 @@ void publishPeak(std::atomic<float>& peak, float value) {
 }
 } // namespace
 
-struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback {
+struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback, AudioProcessorListener {
     AudioDeviceManager manager;
     AudioPluginFormatManager formats;
     std::vector<std::unique_ptr<Chain>> pool;
@@ -131,11 +165,18 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
     std::unique_ptr<Editor> editor;
     Chain* working = nullptr;
     int selected = -1;
+    std::uint64_t chainSerial = 0;
     String notice;
     File testFile;
     File pathFor(int slot) const { return testFile==File() ? preset(slot) : testFile; }
     bool started = false;
     live::Mailbox<Chain> pending;
+    live::MidiControls controls;
+    AudioPluginInstance* listened = nullptr;
+    std::atomic<int> touched{-1};
+    int learnEffect = -1;
+    String learnParameter;
+    double learnUntil = 0;
     std::atomic<int> program{-1}, guitar{0}, block{512}, ioLatency{0};
     std::atomic<double> rate{48000};
     std::atomic<bool> changed{false};
@@ -174,6 +215,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
             }
             manager.closeAudioDevice();
         }
+        stopLearn();
         editor.reset();
         pool.clear();
     }
@@ -198,13 +240,17 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
             p->prepareToPlay(chain->rate,chain->block);
             chain->nodes.push_back({std::move(e),std::move(p)});
         }
+        chain->restoreMappedValues();
         pool.push_back(std::move(chain));
         return pool.back().get();
     }
     void select(Chain* target, int slot) {
         gate.cancelRecovery();
+        stopLearn();
         editor.reset();
+        if (valid(slot)) target->restoreMappedValues();
         working = target;
+        ++chainSerial;
         selected = slot;
         notice.clear();
         pending.publish(target);
@@ -213,6 +259,78 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
         String error;
         if (auto* c = make(std::move(patch),error)) select(c,-1);
         return error;
+    }
+    void stopListening() {
+        if (listened) {
+            listened->removeListener(this);
+            listened = nullptr;
+        }
+    }
+    void stopLearn() {
+        stopListening();
+        controls.stop();
+        touched.store(-1);
+        learnEffect = -1;
+        learnParameter.clear();
+    }
+    void audioProcessorParameterChanged(AudioProcessor*,int,float) override {}
+    void audioProcessorChanged(AudioProcessor*,const ChangeDetails&) override {}
+    void audioProcessorParameterChangeGestureBegin(AudioProcessor*,int index) override {
+        touched.store(index);
+    }
+    void pollMidiControls() {
+        if (learnEffect>=0) {
+            if (Time::getMillisecondCounterHiRes()>=learnUntil) {
+                stopLearn();
+                notice = "MIDI Learn timed out";
+                return;
+            }
+            auto& node = working->nodes[size_t(learnEffect)];
+            const int touchedIndex = touched.exchange(-1);
+            if (listened) {
+                if (isPositiveAndBelow(touchedIndex,node.plugin->getParameters().size())) {
+                    if (auto* param = dynamic_cast<HostedAudioProcessorParameter*>(node.plugin->getParameters()[touchedIndex]);
+                        param && param->isAutomatable() && param->getParameterID().isNotEmpty()) {
+                        learnParameter = param->getParameterID();
+                        stopListening();
+                        controls.waitForCc();
+                        notice = "Move MIDI pedal for " + param->getName(48);
+                    }
+                }
+                return;
+            }
+            if (const int key = controls.learnedKey(); key>=0) {
+                auto* param = hosted(*node.plugin,learnParameter);
+                auto& bindings = node.effect.bindings;
+                if (!param) notice = "MIDI target is no longer available";
+                else {
+                    auto existing = std::find_if(bindings.begin(),bindings.end(),
+                        [this](const auto& b) { return b.id==learnParameter; });
+                    const MidiBinding mapping{learnParameter,key,param->getValue()};
+                    if (existing!=bindings.end()) *existing = mapping;
+                    else if (bindings.size()<maxMidiBindings) bindings.push_back(mapping);
+                    else { stopLearn(); notice = "Too many MIDI assignments for this effect"; return; }
+                    notice = "Learned CH " + String(live::MidiControls::channel(key))
+                        + " CC " + String(live::MidiControls::controller(key))
+                        + " -> " + param->getName(48) + ". Save preset to keep it.";
+                }
+                // The learning event binds only; it doesn't move the parameter.
+                stopLearn();
+            }
+            return;
+        }
+        std::array<int,live::MidiControls::keyCount> values;
+        bool initialized = false;
+        for (auto& node : working->nodes) for (auto& binding : node.effect.bindings) {
+            if (!initialized) { values.fill(-2); initialized = true; }
+            auto& value = values[size_t(binding.key)];
+            if (value==-2) value = controls.take(binding.key);
+            if (value<0) continue;
+            if (auto* param = hosted(*node.plugin,binding.id)) {
+                const float normal = midiValue(*param,value);
+                if (param->getValue()!=normal) param->setValueNotifyingHost(normal);
+            }
+        }
     }
     void timerCallback() override {
         if (changed.exchange(false) && !fresh(working)) {
@@ -226,6 +344,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
             if (fresh(slots[pc])) select(slots[pc],pc);
             else notice = "PC " + String(pc) + ": preload this slot first";
         }
+        pollMidiControls();
         std::erase_if(pool,[this](const auto& c) {
             return c.get()!=working && c->pins.load()==0 &&
                    std::find(slots.begin(),slots.end(),c.get())==slots.end();
@@ -233,6 +352,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback 
     }
     void handleIncomingMidiMessage(MidiInput*,const MidiMessage& m) override {
         if (m.isProgramChange()) program.store(m.getProgramChangeNumber());
+        else if (m.isController()) controls.receive(m.getChannel(),m.getControllerNumber(),m.getControllerValue());
     }
     void interruptDevice() {
         const auto change = gate.stopped();
@@ -368,7 +488,7 @@ String LiveEngine::start() {
     return err;
 }
 void LiveEngine::setMuted(bool v) {
-    if (v) { impl->gate.mute(); return; }
+    if (v) { impl->gate.mute(); impl->stopLearn(); return; }
     const auto state = impl->gate.snapshot();
     if (impl->fresh(impl->working)) impl->gate.enable(state);
 }
@@ -443,16 +563,81 @@ String LiveEngine::setBypass(int i, bool v) {
 String LiveEngine::openEditor(int i) {
     auto& h = *impl;
     if (i<0 || i>=int(h.working->nodes.size())) return "Select an effect";
-    // A ready slot is a snapshot; don't let edits mutate the saved version.
-    if (valid(h.selected) && h.slots[h.selected]==h.working) {
-        String err;
-        auto* copy = h.make(h.working->snapshot(),err);
-        if (!copy) return err;
-        h.slots[h.selected] = copy;
-    }
-    h.selected = -1;
+    if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
+    cancelMidiLearn();
     h.editor.reset();
     h.editor = std::make_unique<Editor>(*h.working->nodes[size_t(i)].plugin);
+    return {};
+}
+
+String LiveEngine::detachPresetForEditing() {
+    auto& h = *impl;
+    // Rebuild from the saved slot, not from the live pedal position.
+    if (valid(h.selected) && h.slots[h.selected]==h.working)
+        if (auto error = preload(h.selected); error.isNotEmpty()) return error;
+    h.selected = -1;
+    return {};
+}
+
+std::vector<LiveEngine::MidiTarget> LiveEngine::midiTargets(int effect) const {
+    std::vector<MidiTarget> result;
+    if (!isPositiveAndBelow(effect,int(impl->working->nodes.size()))) return result;
+    auto& node = impl->working->nodes[size_t(effect)];
+    for (auto* p : node.plugin->getParameters()) {
+        auto* parameter = dynamic_cast<HostedAudioProcessorParameter*>(p);
+        if (!parameter || !parameter->isAutomatable()) continue;
+        const auto id = parameter->getParameterID();
+        if (id.isEmpty()) continue;
+        const auto& bindings = node.effect.bindings;
+        auto it = std::find_if(bindings.begin(),bindings.end(),[&](const auto& b) { return b.id==id; });
+        result.push_back({id,p->getName(48),it==bindings.end() ? -1 : live::MidiControls::channel(it->key),
+                          it==bindings.end() ? -1 : live::MidiControls::controller(it->key)});
+    }
+    return result;
+}
+
+bool LiveEngine::isMidiLearning(int effect) const { return impl->learnEffect==effect && effect>=0; }
+void LiveEngine::cancelMidiLearn() {
+    if (impl->learnEffect>=0) { impl->stopLearn(); impl->notice.clear(); }
+}
+bool LiveEngine::isCurrentChain(std::uint64_t serial) const { return serial==impl->chainSerial; }
+std::uint64_t LiveEngine::chainSerial() const { return impl->chainSerial; }
+
+String LiveEngine::armMidiLearn(int effect,const String& parameterId) {
+    auto& h = *impl;
+    if (!isPositiveAndBelow(effect,int(h.working->nodes.size()))) return "Select an effect";
+    auto& node = h.working->nodes[size_t(effect)];
+    auto* parameter = parameterId.isEmpty() ? nullptr : hosted(*node.plugin,parameterId);
+    if (!parameterId.isEmpty() && !parameter) return "This parameter is not available for MIDI Learn";
+    if (parameterId.isEmpty()) {
+        if (auto error = openEditor(effect); error.isNotEmpty()) return error;
+    } else {
+        if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
+        cancelMidiLearn();
+    }
+    h.learnEffect = effect;
+    h.learnParameter = parameterId;
+    h.learnUntil = Time::getMillisecondCounterHiRes()+20000;
+    if (!parameter) {
+        h.listened = node.plugin.get();
+        h.listened->addListener(&h);
+        h.controls.waitForKnob();
+        h.notice = "Move a knob in the plug-in, then move the MIDI pedal";
+    } else {
+        h.controls.waitForCc();
+        h.notice = "Move MIDI pedal for " + parameter->getName(48);
+    }
+    return {};
+}
+
+String LiveEngine::removeMidiBinding(int effect,const String& id) {
+    auto& h = *impl;
+    if (!isPositiveAndBelow(effect,int(h.working->nodes.size()))) return "Select an effect";
+    if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
+    h.stopLearn();
+    auto& bindings = h.working->nodes[size_t(effect)].effect.bindings;
+    std::erase_if(bindings,[&](const auto& b) { return b.id==id; });
+    h.notice = "MIDI assignment removed. Save preset to keep the change.";
     return {};
 }
 
@@ -467,6 +652,13 @@ String LiveEngine::savePreset(int slot,const String& name) {
         element->setAttribute("bypass",e.bypass);
         element->setAttribute("state",e.state.toBase64Encoding());
         element->addChildElement(e.desc.createXml().release());
+        for (auto& b : e.bindings) {
+            auto* map = element->createNewChildElement("midi");
+            map->setAttribute("param",b.id);
+            map->setAttribute("ch",live::MidiControls::channel(b.key));
+            map->setAttribute("cc",live::MidiControls::controller(b.key));
+            map->setAttribute("value",String(b.savedValue,9));
+        }
     }
     String error;
     auto* copy = impl->make(std::move(patch),error);
@@ -498,7 +690,7 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
         Effect e;
         auto* desc = child->getFirstChildElement();
         if (patch.size()>=maxEffects || !child->hasTagName("effect") || !desc ||
-            child->getNumChildElements()!=1 || !child->hasAttribute("state") ||
+            child->getNumChildElements()>int(maxMidiBindings)+1 || !child->hasAttribute("state") ||
             !(child->compareAttribute("bypass","0") || child->compareAttribute("bypass","1")) ||
             !e.desc.loadFromXml(*desc) || e.desc.pluginFormatName!="VST3" || e.desc.isInstrument ||
             !File::isAbsolutePath(e.desc.fileOrIdentifier) ||
@@ -509,6 +701,20 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
         if (state.getLargeIntValue() < 0 || state.getLargeIntValue() > state.length() ||
             !e.state.fromBase64Encoding(state) || e.state.toBase64Encoding()!=state)
             return "Corrupt plug-in state";
+        for (auto* map=desc->getNextElement(); map; map=map->getNextElement()) {
+            const auto id = map->getStringAttribute("param");
+            const auto ch = map->getStringAttribute("ch");
+            const auto cc = map->getStringAttribute("cc");
+            const auto value = map->getStringAttribute("value");
+            // Canonical decimal in [0,1]; keep old presets with no mappings compatible.
+            const auto number = value.getFloatValue();
+            if (!map->hasTagName("midi") || map->getFirstChildElement() || id.isEmpty() || id.length()>128
+                || !decimal(ch,1,16) || !decimal(cc,0,119) || !std::isfinite(number) || number<0 || number>1
+                || value!=String(number,9)
+                || std::any_of(e.bindings.begin(),e.bindings.end(),[&](const auto& b) { return b.id==id; }))
+                return "Invalid MIDI assignment in preset";
+            e.bindings.push_back({id,live::MidiControls::key(ch.getIntValue(),cc.getIntValue()),number});
+        }
         e.bypass = child->getBoolAttribute("bypass");
         patch.push_back(std::move(e));
     }
@@ -741,10 +947,40 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         return peak>1.e-7f && !h.incoming && h.current==h.working;
     };
     if (!render()) return 22;
+    auto targets = host.midiTargets(0);
+    auto chosen = std::find_if(targets.begin(),targets.end(),[&](const auto& t) {
+        auto* p = hosted(*h.working->nodes[0].plugin,t.id);
+        return p && !p->isDiscrete() && t.name.containsIgnoreCase("Mix");
+    });
+    if (chosen==targets.end())
+        chosen = std::find_if(targets.begin(),targets.end(),[&](const auto& t) {
+            auto* p = hosted(*h.working->nodes[0].plugin,t.id);
+            return p && !p->isDiscrete();
+        });
+    // Run MIDI integration on an automatable continuous parameter when available.
+    String tested;
+    if (chosen!=targets.end()) {
+        tested = chosen->id;
+        auto* p = hosted(*h.working->nodes[0].plugin,tested);
+        const auto initial = p->getValue();
+        if (host.armMidiLearn(0,tested).isNotEmpty() || !host.isMidiLearning(0)) return 40;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
+        h.timerCallback();
+        if (host.isMidiLearning(0) || p->getValue()!=initial) return 41;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(4,11,127));
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,12,127));
+        h.timerCallback();
+        if (p->getValue()!=initial) return 42;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,32));
+        h.timerCallback();
+        if (std::abs(p->getValue()-32.f/127.f)>1.e-6f || !render()) return 43;
+    } else if (trustedPlugin.getFileName()=="Aurora Ensemble.vst3") return 51;
     if (host.savePreset(0,"Offline").isNotEmpty() || !host.ready(0)) return 23;
     TemporaryFile backup(".xml"), invalid(".xml");
     const auto saved = h.testFile.loadFileAsString();
     const auto& file = backup.getFile();
+    if (tested.isNotEmpty() && !saved.contains("cc=\"11\"")) return 52;
     if (host.exportPreset(0,file).isNotEmpty() || file.loadFileAsString()!=saved ||
         host.exportPreset(0,file).isEmpty() || host.importPreset(0,file).isEmpty()) return 29;
     auto* before = h.slots[0];
@@ -761,6 +997,47 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,0));
     h.timerCallback();
     if (host.activeSlot()!=0 || host.plugins().size()!=1 || !render()) return 26;
+    if (tested.isNotEmpty()) {
+        auto* p = hosted(*h.working->nodes[0].plugin,tested);
+        if (!p || std::abs(p->getValue()-32.f/127.f)>1.e-6f) return 44;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,64));
+        h.timerCallback();
+        if (std::abs(p->getValue()-64.f/127.f)>1.e-6f) return 45;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::programChange(1,0));
+        h.timerCallback();
+        if (std::abs(p->getValue()-32.f/127.f)>1.e-6f) return 46;
+        if (host.armMidiLearn(0,tested).isNotEmpty()) return 47;
+        host.setMuted(true);
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(1,13,127));
+        h.timerCallback();
+        const auto bindings = host.midiTargets(0);
+        if (host.isMidiLearning(0) || std::none_of(bindings.begin(),bindings.end(),[&](const auto& b) {
+            return b.id==tested && b.channel==3 && b.cc==11;
+        })) return 48;
+        if (host.removeMidiBinding(0,tested).isNotEmpty()) return 49;
+        host.setMuted(false);
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,127));
+        h.timerCallback();
+        if (std::abs(p->getValue()-32.f/127.f)>1.e-6f) return 50;
+    }
+    if (tested.isNotEmpty() && chosen->name.containsIgnoreCase("Mix")) {
+        // Native VST3 beginEdit/performEdit forwarding can be tested without
+        // moving a physical knob: enter the same public JUCE gesture path.
+        if (host.armMidiLearn(0).isNotEmpty() || !h.listened) return 53;
+        auto* p = hosted(*h.working->nodes[0].plugin,tested);
+        p->beginChangeGesture();
+        p->endChangeGesture();
+        h.timerCallback();
+        if (h.listened || h.learnParameter!=tested) return 54;
+        h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(2,7,127));
+        h.timerCallback();
+        const auto bindings = host.midiTargets(0);
+        if (host.isMidiLearning(0) || std::none_of(bindings.begin(),bindings.end(),[&](const auto& b) {
+            return b.id==tested && b.channel==2 && b.cc==7;
+        })) return 55;
+        h.editor.reset();
+    }
     if (host.setBypass(0,true).isNotEmpty() || host.pluginLatency()!=0 || !render()) return 27;
     h.timerCallback();
     if (host.recall(0).isNotEmpty() || host.plugins()[0].bypassed || !render()) return 28;
