@@ -569,6 +569,8 @@ private:
             const char* labels[] = {"Stereo","L only (keep R)","R only (keep L)","Swap L/R before VST"};
             for (int i=0; i<4; ++i) modes.addItem (100+i,labels[i],true,int(node.mode)==i);
             menu.addSubMenu ("Channel mode",modes);
+            if (node.isReturn)
+                menu.addItem (300,"Return level: " + String (node.returnLevel * 0.1, 1) + " dB");
         }
         for (int i=index+1; i<count; ++i)
         {
@@ -581,9 +583,27 @@ private:
         else menu.addSubMenu ("Output sends",sends,index+1<count);
         if (!menu.getNumItems()) { report ("Add a VST3 first."); return; }
         menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&anchor),
-            [safe = SafePointer<LivePanel> (this),index,serial,fx] (int id)
+            [safe = SafePointer<LivePanel> (this), button = SafePointer<Component> (&anchor),index,serial,fx] (int id)
             {
                 if (!safe || !safe->engine.isCurrentChain(serial) || id<=0) return;
+                if (id==300 && button)
+                {
+                    auto slider = std::make_unique<Slider>(Slider::LinearHorizontal,Slider::TextBoxRight);
+                    slider->setSize (320,56);
+                    slider->setTitle ("Parallel return level");
+                    slider->setTextBoxStyle (Slider::TextBoxRight,false,82,24);
+                    slider->setTextValueSuffix (" dB");
+                    slider->setRange (LiveEngine::minReturnLevel * 0.1, LiveEngine::maxReturnLevel * 0.1, 0.1);
+                    slider->setDoubleClickReturnValue (true,0.0);
+                    slider->setValue (fx[(size_t) index].returnLevel * 0.1,dontSendNotification);
+                    slider->onValueChange = [safe,index,serial,raw = slider.get()] {
+                        if (!safe || !safe->engine.isCurrentChain(serial)) return;
+                        safe->report (safe->engine.setReturnLevel(index,roundToInt(raw->getValue()*10)),
+                                      "Return level changed. Save to keep it.");
+                    };
+                    CallOutBox::launchAsynchronously (std::move(slider),button->getScreenBounds(),nullptr);
+                    return;
+                }
                 if (id>=200)
                 {
                     const auto target = id-200;
@@ -707,6 +727,7 @@ private:
             const auto source = fx.source==LiveEngine::previousEffect ? (i==0 ? "Input" : "Prev")
                               : fx.source<0 ? "Input" : "#" + String (fx.source+1);
             row.delay.setText (String(source) + " > " + modes[int(fx.mode)]
+                + (fx.isReturn ? " / Return " + String(fx.returnLevel * 0.1,1) + " dB" : String())
                 + (showLatency.getToggleState() ? " / " + String(fx.latency) + " smp" : String()), dontSendNotification);
             row.midiState.setText (engine.midiSummary ((int) i), dontSendNotification);
             row.midi.setButtonText (engine.isMidiLearning ((int) i) ? "Cancel" : "MIDI");
