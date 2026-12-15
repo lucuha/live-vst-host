@@ -81,6 +81,18 @@ struct Node {
     Effect effect;
     std::unique_ptr<AudioPluginInstance> plugin;
 };
+void publishPeak(std::atomic<float>& peak, float value) {
+    float old = peak.load(std::memory_order_relaxed);
+    // The meter may reset between our read and update. In particular, even
+    // when old >= value, verify old before deciding to discard this window.
+    while (!peak.compare_exchange_weak(old, std::max(old,value), std::memory_order_relaxed)) {}
+}
+float signalPeak(const AudioBuffer<float>& buffer, int first, int channels, int frames) {
+    float peak = 0.f;
+    for (int c=first;c<first+channels;++c)
+        peak = std::max(peak,buffer.getMagnitude(c,0,frames));
+    return peak;
+}
 struct Chain {
     std::uint64_t id = 0;
     std::vector<Node> nodes;
@@ -89,6 +101,8 @@ struct Chain {
     AudioBuffer<float> single;
     std::vector<int> ends;
     bool parallel = false, compensate = false;
+    struct MeterPeaks { std::atomic<float> in{}, out{}; };
+    std::array<MeterPeaks,maxEffects> meters;
     std::array<std::atomic<float>,maxEffects> returnTarget{};
     std::array<SmoothedValue<float>,maxEffects> returnGain;
     static_assert(std::atomic<float>::is_always_lock_free);
@@ -228,14 +242,21 @@ struct Chain {
             }
         }
     }
-    bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames) {
-        if (n.effect.bypass) return true;
-        auto& fx = *n.plugin;
-        const int inputs = fx.getTotalNumInputChannels(), outputs = fx.getTotalNumOutputChannels();
-        if (inputs<1 || inputs>2 || outputs<1 || outputs>2 || fx.isSuspended()) return false;
+    bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames,MeterPeaks* meter) {
         using M = LiveEngine::RouteMode;
         const auto mode = n.effect.mode;
         const int side = mode==M::left ? 0 : mode==M::right ? 1 : -1;
+        if (n.effect.bypass) {
+            if (meter) {
+                const auto peak = signalPeak(buffer,std::max(0,side),side<0 ? 2 : 1,frames);
+                publishPeak(meter->in,peak);
+                publishPeak(meter->out,peak);
+            }
+            return true;
+        }
+        auto& fx = *n.plugin;
+        const int inputs = fx.getTotalNumInputChannels(), outputs = fx.getTotalNumOutputChannels();
+        if (inputs<1 || inputs>2 || outputs<1 || outputs>2 || fx.isSuspended()) return false;
         auto& work = side>=0 ? single : buffer;
         if (side>=0)
             for (int c=0;c<2;++c) work.copyFrom(c,0,buffer,side,0,frames);
@@ -249,16 +270,20 @@ struct Chain {
         }
         float* channels[]{left,right};
         AudioBuffer<float> view(channels,std::max(inputs,outputs),frames);
+        if (meter) publishPeak(meter->in,signalPeak(view,0,inputs,frames));
         midi.clear();
         fx.processBlock(view,midi);
+        if (meter) publishPeak(meter->out,signalPeak(view,side==1 && outputs==2 ? 1 : 0,
+                                                     side<0 ? outputs : 1,frames));
         if (outputs==1) FloatVectorOperations::copy(right,left,frames);
         if (side>=0) buffer.copyFrom(side,0,work,side,0,frames);
         return true;
     }
-    bool render(AudioBuffer<float>& buffer,int frames) {
+    bool render(AudioBuffer<float>& buffer,int frames,bool collectMeters = false) {
         bool ready = true;
         if (!parallel) {
-            for (auto& node : nodes) ready = renderNode(node,buffer,frames) && ready;
+            for (size_t i=0;i<nodes.size();++i)
+                ready = renderNode(nodes[i],buffer,frames,collectMeters ? &meters[i] : nullptr) && ready;
             return ready;
         }
         const bool align = compensate && ends.size()>1 && !compensationStale.load(std::memory_order_relaxed);
@@ -268,7 +293,7 @@ struct Chain {
             const auto& source = input<0 ? buffer : stages[size_t(input)];
             auto& out = stages[size_t(i)];
             for (int c=0;c<2;++c) out.copyFrom(c,0,source,c,0,frames);
-            ready = renderNode(node,out,frames) && ready;
+            ready = renderNode(node,out,frames,collectMeters ? &meters[size_t(i)] : nullptr) && ready;
             if (align) {
                 using M = LiveEngine::RouteMode;
                 if (node.effect.mode==M::left || node.effect.mode==M::right)
@@ -343,12 +368,7 @@ struct Editor final : DocumentWindow {
     void closeButtonPressed() override { setVisible(false); }
     AudioPluginInstance* const plugin;
 };
-void publishPeak(std::atomic<float>& peak, float value) {
-    float old = peak.load(std::memory_order_relaxed);
-    // The meter may reset between our read and update. In particular, even
-    // when old >= value, verify old before deciding to discard this window.
-    while (!peak.compare_exchange_weak(old, std::max(old,value), std::memory_order_relaxed)) {}
-}
+
 } // namespace
 
 struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback, AudioProcessorListener {
@@ -364,6 +384,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         return it==editors.end() ? nullptr : it->get();
     }
     Chain* working = nullptr;
+    std::atomic<bool> effectMeters{false};
     int selected = -1;
     std::uint64_t chainSerial = 0, nextChainId = 0;
     std::atomic<std::uint64_t> renderedChain{0};
@@ -660,9 +681,10 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             } else a.clear();
             if (incoming) for (int c=0; c<2; ++c) b.copyFrom(c,0,a,c,0,n);
             const bool prepared = fresh(current);
-            const bool rendered = prepared && current->render(a,n);
+            const bool metering = effectMeters.load(std::memory_order_relaxed);
+            const bool rendered = prepared && current->render(a,n,metering && !incoming);
             if (!prepared) a.clear();
-            if (incoming) incoming->render(b,n);
+            if (incoming) incoming->render(b,n,metering);
             // A stale token cannot undo an Esc/mute between checking and enabling.
             if (recoveryToken) {
                 if (!autoResume.load() || gate.snapshot() != recoveryToken) {
@@ -746,6 +768,20 @@ int LiveEngine::deviceLatency() const { return impl->ioLatency.load(); }
 int LiveEngine::pluginLatency() const { return impl->working->latency(); }
 float LiveEngine::inputPeak() const { return impl->inPeak.exchange(0.f); }
 float LiveEngine::peak() const { return impl->outPeak.exchange(0.f); }
+void LiveEngine::setEffectMeters(bool enabled) {
+    impl->effectMeters.store(enabled,std::memory_order_relaxed);
+    for (const auto& chain : impl->pool)
+        for (auto& meter : chain->meters) {
+            meter.in.store(0.f,std::memory_order_relaxed);
+            meter.out.store(0.f,std::memory_order_relaxed);
+        }
+}
+LiveEngine::EffectPeaks LiveEngine::takeEffectPeaks(int index) {
+    auto& chain = *impl->working;
+    if (!isPositiveAndBelow(index,int(chain.nodes.size()))) return {};
+    auto& meter = chain.meters[size_t(index)];
+    return {meter.in.exchange(0.f,std::memory_order_relaxed),meter.out.exchange(0.f,std::memory_order_relaxed)};
+}
 int LiveEngine::activeSlot() const { return impl->selected; }
 bool LiveEngine::chainApplied() const {
     return impl->renderedChain.load(std::memory_order_relaxed)==impl->working->id;
@@ -1512,6 +1548,27 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     // Verify planning includes the unprocessed channel and both channels of
     // the fast return, even for a short block and an asymmetric graph.
     if (host.setDelayCompensation(true).isNotEmpty()) return 88;
+    auto* meterChain = h.working;
+    AudioBuffer<float> meterBuffer(2,128);
+    meterBuffer.clear();
+    meterBuffer.setSample(0,0,-.25f);
+    meterBuffer.setSample(1,0,.75f);
+    auto checkNode = [&](M mode,bool collect,float expected) {
+        Node bypass;
+        bypass.effect.bypass = true;
+        bypass.effect.mode = mode;
+        auto* meter = collect ? &meterChain->meters[0] : nullptr;
+        if (!meterChain->renderNode(bypass,meterBuffer,128,meter)) return false;
+        const auto measured = host.takeEffectPeaks(0);
+        return measured.in==expected && measured.out==expected
+            && meterBuffer.getSample(0,0)==-.25f && meterBuffer.getSample(1,0)==.75f;
+    };
+    if (!checkNode(M::stereo,true,.75f) || !checkNode(M::left,true,.25f)
+        || !checkNode(M::right,true,.75f) || !checkNode(M::stereo,false,0.f)) return 96;
+    host.setEffectMeters(true);
+    if (!render() || !render()) return 97;
+    host.setEffectMeters(false);
+    if (!render() || host.takeEffectPeaks(0).in!=0.f || host.takeEffectPeaks(0).out!=0.f) return 98;
     const auto oldLatency = host.pluginLatency();
     const auto oldSerial = host.chainSerial();
     if (host.setReturnLevel(0,-60).isEmpty() || host.setReturnLevel(1,-601).isEmpty()
