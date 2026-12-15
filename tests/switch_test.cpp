@@ -29,6 +29,20 @@ int main() {
     midi.receive(3,11,16);
     midi.receive(3,11,127);
     check(midi.take(key)==127 && midi.take(other)==-1);
+    midi.receive(3,11,4);
+    midi.receiveProgram(0);
+    check(midi.take(key)==-1 && midi.takeProgram()==0 && midi.take(key)==-1);
+    midi.waitForCc();
+    midi.receive(3,11,7);
+    midi.receiveProgram(9);
+    midi.receive(3,11,99);
+    check(midi.learnedKey()<0 && midi.take(key)==-1 && midi.takeProgram()==9 && midi.take(key)==99);
+    midi.receiveProgram(18);
+    midi.receive(3,11,11);
+    midi.receiveProgram(19);
+    midi.receive(3,11,22);
+    midi.discardFailedProgramControls();
+    check(midi.takeProgram()==19 && midi.take(key)==22);
     for (int rate : {44100,48000,88200,96000,176400,192000}) {
         for (int latency : {0,1,17,513,4096}) {
             live::SwitchEnvelope e;
