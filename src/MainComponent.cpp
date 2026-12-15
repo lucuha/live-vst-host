@@ -71,7 +71,7 @@ struct FxRow final : Component
         label (*this, title, 17, paper);
         label (*this, delay, 13, dim);
         label (*this, midiState, 13, mint);
-        for (auto* b : { &toggle, &edit, &midi, &up, &down, &remove })
+        for (auto* b : { &toggle, &edit, &midi, &route, &up, &down, &remove })
             addAndMakeVisible (*b);
         style (remove, key, red);
     }
@@ -82,6 +82,7 @@ struct FxRow final : Component
         remove.setBounds (line.removeFromRight (68).reduced (2));
         down.setBounds (line.removeFromRight (56).reduced (2));
         up.setBounds (line.removeFromRight (44).reduced (2));
+        route.setBounds (line.removeFromRight (56).reduced (2));
         midi.setBounds (line.removeFromRight (58).reduced (2));
         edit.setBounds (line.removeFromRight (60).reduced (2));
         title.setBounds (line.removeFromTop (20));
@@ -94,7 +95,7 @@ struct FxRow final : Component
         g.fillRoundedRectangle (getLocalBounds().reduced (0, 2).toFloat(), 8);
     }
     Label title, delay, midiState;
-    TextButton toggle, edit { "Edit" }, midi { "MIDI" }, up { "Up" }, down { "Down" }, remove { "Remove" };
+    TextButton toggle, edit { "Edit" }, midi { "MIDI" }, route { "Route" }, up { "Up" }, down { "Down" }, remove { "Remove" };
 };
 
 class LivePanel final : public Component, public FileDragAndDropTarget, private Timer
@@ -122,7 +123,7 @@ public:
         empty.setJustificationType (Justification::centred);
         empty.setText ("Drop a .vst3 file or bundle here", dontSendNotification);
         chainTitle.setText ("SIGNAL CHAIN", dontSendNotification);
-        for (auto* b : { &previous, &next, &add, &settings, &mute, &save, &load, &prepare })
+        for (auto* b : { &previous, &next, &add, &settings, &mute, &save, &load, &prepare, &inputSend })
             board.addAndMakeVisible (*b);
         board.addAndMakeVisible (viewport);
         board.addAndMakeVisible (input);
@@ -175,6 +176,7 @@ public:
         };
         settings.onClick = [this] { openSettings(); };
         mute.onClick = [this] { toggleMute(); };
+        inputSend.onClick = [this] { routingMenu (-1, inputSend); };
         add.onClick = [this] { browse(); };
         select (0);
         refreshChain();
@@ -298,7 +300,8 @@ public:
             slots[(size_t) i].setBounds (left.removeFromTop (left.getHeight() / (8 - i)).reduced (2));
         auto strip = area.removeFromTop (42);
         add.setBounds (strip.removeFromRight (125).reduced (2));
-        chainTitle.setBounds (strip.removeFromLeft (135));
+        chainTitle.setBounds (strip.removeFromLeft (115));
+        inputSend.setBounds (strip.removeFromRight (112).reduced (2));
         input.setBounds (strip.reduced (10, 3));
         area.removeFromTop (4);
         viewport.setBounds (area);
@@ -517,6 +520,54 @@ private:
         refreshBank();
     }
 
+    void routingMenu (int index, Component& anchor)
+    {
+        using Mode = LiveEngine::RouteMode;
+        const auto fx = engine.plugins();
+        const auto count = (int) fx.size();
+        const auto serial = engine.chainSerial();
+        PopupMenu menu, inputs, modes, sends;
+        const auto name = [&](int i) { return String (i+1) + "  " + fx[(size_t) i].name; };
+        if (index>=0)
+        {
+            const auto& node = fx[(size_t) index];
+            inputs.addItem (1,"Previous (serial)",true,node.source==LiveEngine::previousEffect);
+            inputs.addItem (2,"Host input",true,node.source==LiveEngine::hostInput);
+            for (int i=0; i<index; ++i) inputs.addItem (3+i,name(i),true,node.source==i);
+            menu.addSubMenu ("Input from",inputs);
+            const char* labels[] = {"Stereo","L only (keep R)","R only (keep L)","Swap L/R before VST"};
+            for (int i=0; i<4; ++i) modes.addItem (100+i,labels[i],true,int(node.mode)==i);
+            menu.addSubMenu ("Channel mode",modes);
+        }
+        for (int i=index+1; i<count; ++i)
+        {
+            const auto source = fx[(size_t) i].source==LiveEngine::previousEffect ? i-1 : fx[(size_t) i].source;
+            sends.addItem (200+i,name(i),source!=index || index>=0,source==index);
+        }
+        if (index<0) menu = std::move(sends);
+        else menu.addSubMenu ("Output sends",sends,index+1<count);
+        if (!menu.getNumItems()) { report ("Add a VST3 first."); return; }
+        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&anchor),
+            [safe = SafePointer<LivePanel> (this),index,serial,fx] (int id)
+            {
+                if (!safe || !safe->engine.isCurrentChain(serial) || id<=0) return;
+                if (id>=200)
+                {
+                    const auto target = id-200;
+                    if (!isPositiveAndBelow(target,(int) fx.size())) return;
+                    const auto input = fx[(size_t) target].source==LiveEngine::previousEffect
+                        ? target-1 : fx[(size_t) target].source;
+                    safe->report (safe->engine.setSend(index,target,input!=index),"Routing changed. Save to keep it.");
+                }
+                else if (index>=0)
+                {
+                    const auto& node = fx[(size_t) index];
+                    safe->report (safe->engine.setRouting(index,id>=100 ? node.source : id-3,
+                        id>=100 ? static_cast<Mode>(id-100) : node.mode),"Routing changed. Save to keep it.");
+                }
+            });
+    }
+
     void midiMenu (int index)
     {
         if (engine.isMidiLearning (index))
@@ -587,6 +638,7 @@ private:
             auto& row = *rows.emplace_back (std::make_unique<FxRow>());
             rack.addAndMakeVisible (row);
             row.edit.onClick = [this, index] { report (engine.openEditor (index)); };
+            row.route.onClick = [this, index] { routingMenu (index,rows[(size_t) index]->route); };
             row.midi.onClick = [this, index] { midiMenu (index); };
             row.up.onClick = [this, index] { report (engine.movePlugin (index, -1)); };
             row.down.onClick = [this, index] { report (engine.movePlugin (index, 1)); };
@@ -603,8 +655,11 @@ private:
             const auto& fx = plugins[i];
             row.title.setText (String ((int) i + 1) + "   " + fx.name, dontSendNotification);
             row.title.setColour (Label::textColourId, fx.bypassed ? dim : paper);
-            row.delay.setText (showLatency.getToggleState() ? String (fx.latency) + " samples" : "VST3",
-                               dontSendNotification);
+            const char* modes[] = {"L/R","L only","R only","Swap"};
+            const auto source = fx.source==LiveEngine::previousEffect ? (i==0 ? "Input" : "Prev")
+                              : fx.source<0 ? "Input" : "#" + String (fx.source+1);
+            row.delay.setText (String(source) + " > " + modes[int(fx.mode)]
+                + (showLatency.getToggleState() ? " / " + String(fx.latency) + " smp" : String()), dontSendNotification);
             row.midiState.setText (engine.midiSummary ((int) i), dontSendNotification);
             row.midi.setButtonText (engine.isMidiLearning ((int) i) ? "Cancel" : "MIDI");
             row.toggle.setButtonText (fx.bypassed ? "Bypass" : "ON");
@@ -713,6 +768,7 @@ private:
     unsigned tick = 0;
     bool hover = false, lastApplied = false;
     std::array<bool, 8> bankReady{};
+    TextButton inputSend { "Input sends" };
     TextButton importButton { "Import XML" }, exportButton { "Export XML" };
     std::unique_ptr<FileChooser> chooser;
     SafePointer<DialogWindow> dialog;
