@@ -34,6 +34,9 @@ public:
     void setMuted(bool);
     bool muted() const;
     bool autoResume() const;
+    bool delayCompensation() const;
+    bool delayCompensationNeedsRefresh() const;
+    juce::String setDelayCompensation(bool);
     juce::String setAutoResume(bool);
     void setInputChannel(int index);
     int inputChannel() const;
