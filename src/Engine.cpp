@@ -399,6 +399,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     std::atomic<bool> effectMeters{false};
     int selected = -1;
     std::uint64_t chainSerial = 0, nextChainId = 0;
+    std::atomic<bool> activeRenderFailed{false};
     std::atomic<std::uint64_t> renderedChain{0}, rejectedChain{0};
     String notice;
     File testFile;
@@ -639,6 +640,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         } else recoveryToken = 0;
     }
     void beginRoute(Route next, int latency) {
+        activeRenderFailed.store(false,std::memory_order_relaxed);
         const auto stop = gate.stopped();
         const bool eligible = recoveryToken && recoveryToken == stop.before
                            && next.known() && route == next;
@@ -667,6 +669,7 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
     void audioDeviceStopped() override {
         interruptDevice();
         ioLatency.store(0);
+        activeRenderFailed.store(false,std::memory_order_relaxed);
         renderedChain.store(0);
         if (incoming) {
             current->pins.fetch_sub(1);
@@ -710,13 +713,16 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
             if (incoming) for (int c=0; c<2; ++c) b.copyFrom(c,0,a,c,0,n);
             const bool prepared = fresh(current);
             const bool metering = effectMeters.load(std::memory_order_relaxed);
-            const bool rendered = prepared && current->render(a,n,metering && !incoming);
-            if (!prepared) a.clear();
+            // A failed in-place render can still contain dry input or partial audio.
+            const auto renderChecked = [n](auto& chain, auto& buffer, bool collect) noexcept {
+                try { return chain.render(buffer,n,collect,true); }
+                catch (...) { return false; }
+            };
+            const bool rendered = prepared && renderChecked(*current,a,metering && !incoming);
+            activeRenderFailed.store(prepared && !rendered,std::memory_order_relaxed);
+            if (!rendered) a.clear();
             if (incoming) {
-                bool targetOk = false;
-                try { targetOk = incoming->render(b,n,metering,true); }
-                catch (...) { /* Never mix an incomplete candidate block. */ }
-                if (!targetOk) {
+                if (!renderChecked(*incoming,b,metering)) {
                     const auto rejected = incoming->id;
                     incoming->pins.fetch_sub(1);
                     incoming = nullptr;
@@ -825,7 +831,11 @@ int LiveEngine::activeSlot() const { return impl->selected; }
 bool LiveEngine::chainApplied() const {
     return impl->renderedChain.load(std::memory_order_relaxed)==impl->working->id;
 }
+bool LiveEngine::activeRenderFailed() const {
+    return impl->activeRenderFailed.load(std::memory_order_relaxed);
+}
 String LiveEngine::status() const {
+    if (activeRenderFailed()) return "Active VST failed: affected chain silenced. Check effects or switch presets.";
     if (impl->working->compensationStale.load(std::memory_order_relaxed))
         return "PDC paused: VST latency changed. Open the PDC menu to refresh or turn it off.";
     return impl->notice;
@@ -1461,6 +1471,19 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         invalidSignal.setSample(1,3,std::numeric_limits<float>::infinity());
         if (!finiteSignal(invalidSignal,0,1,4) || finiteSignal(invalidSignal,0,2,4)) return 105;
     }
+    {
+        // A suspended active plug-in must not turn into a full-level dry route.
+        auto& active = *h.current->nodes[0].plugin;
+        active.suspendProcessing(true);
+        in.fill(.1f);
+        h.audioDeviceIOCallbackWithContext(inputs,1,outputs,2,128,{});
+        for (auto* channel : outputs)
+            for (int i=0; i<128; ++i)
+                if (channel[i]!=0.f) return 130;
+        if (!host.status().contains("Active VST failed")) return 131;
+        active.suspendProcessing(false);
+        if (!render() || host.status().contains("Active VST failed")) return 132;
+    }
     host.setEffectMeters(true);
     if (!render()) return 99;
     const auto activePeaks = host.takeEffectPeaks(0);
@@ -1595,6 +1618,19 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.savePreset(0,"Parallel").isNotEmpty() || host.preload(0).isNotEmpty()
         || host.recall(0).isNotEmpty() || host.plugins()[2].source!=0 || host.plugins()[2].mode!=M::right
         || !render()) return 65;
+    {
+        // A faulty parallel return must not expose a partial mix, and must
+        // not prevent a healthy preset from taking over.
+        if (host.preload(0).isNotEmpty()) return 133;
+        h.current->nodes[2].plugin->suspendProcessing(true);
+        in.fill(.1f);
+        h.audioDeviceIOCallbackWithContext(inputs,1,outputs,2,37,{});
+        for (auto* channel : outputs)
+            for (int i=0; i<37; ++i)
+                if (channel[i]!=0.f) return 134;
+        if (!host.activeRenderFailed() || host.recall(0).isNotEmpty()
+            || !render() || host.activeRenderFailed()) return 135;
+    }
     if (host.openEditor(0).isNotEmpty() || host.openEditor(1).isNotEmpty()
         || host.openEditor(2).isNotEmpty() || h.editors.size()!=3) return 68;
     auto* first = h.findEditor(h.working->nodes[0].plugin.get());

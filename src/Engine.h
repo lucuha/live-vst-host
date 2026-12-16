@@ -57,6 +57,7 @@ public:
     juce::String presetName(int slot) const;
     int activeSlot() const;
     bool chainApplied() const;
+    bool activeRenderFailed() const;
     double sampleRate() const;
     int blockSize() const;
     int deviceLatency() const;
