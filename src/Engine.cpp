@@ -719,7 +719,6 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                 catch (...) { return false; }
             };
             const bool rendered = prepared && renderChecked(*current,a,metering && !incoming);
-            activeRenderFailed.store(prepared && !rendered,std::memory_order_relaxed);
             if (!rendered) a.clear();
             if (incoming) {
                 if (!renderChecked(*incoming,b,metering)) {
@@ -755,10 +754,12 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                     output[c][offset+i] = live::safeOutput(v);
                 }
             }
-            if (incoming && envelope.finished()) {
+            const bool switched = incoming && envelope.finished();
+            if (switched) {
                 current->pins.fetch_sub(1);
                 current = std::exchange(incoming,nullptr);
             }
+            activeRenderFailed.store(!switched && prepared && !rendered,std::memory_order_relaxed);
             renderedChain.store(fresh(current) ? current->id : 0, std::memory_order_relaxed);
             offset+=n;
         }
@@ -1628,8 +1629,13 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         for (auto* channel : outputs)
             for (int i=0; i<37; ++i)
                 if (channel[i]!=0.f) return 134;
-        if (!host.activeRenderFailed() || host.recall(0).isNotEmpty()
-            || !render() || host.activeRenderFailed()) return 135;
+        if (!host.activeRenderFailed() || host.recall(0).isNotEmpty()) return 135;
+        // Inspect the hand-off itself: another callback would hide stale failure state.
+        for (int k=0; k<375 && h.current!=h.working; ++k)
+            h.audioDeviceIOCallbackWithContext(inputs,1,outputs,2,128,{});
+        if (h.current!=h.working || !host.chainApplied() || host.activeRenderFailed()
+            || host.status().contains("Active VST failed")) return 136;
+        if (!render()) return 137;
     }
     if (host.openEditor(0).isNotEmpty() || host.openEditor(1).isNotEmpty()
         || host.openEditor(2).isNotEmpty() || h.editors.size()!=3) return 68;
