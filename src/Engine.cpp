@@ -1305,6 +1305,73 @@ String LiveEngine::recall(int slot) {
 // third-party plug-ins, showing an editor, or changing any saved settings.
 int LiveEngine::runOfflineTest() {
     {
+        struct Passthrough final : AudioPluginInstance {
+            Passthrough() : AudioPluginInstance(BusesProperties()
+                .withInput("In",AudioChannelSet::stereo(),true)
+                .withOutput("Out",AudioChannelSet::stereo(),true)) {}
+            void fillInPluginDescription(PluginDescription&) const override {}
+            const String getName() const override { return "Passthrough"; }
+            void prepareToPlay(double,int) override {}
+            void releaseResources() override {}
+            void processBlock(AudioBuffer<float>&,MidiBuffer&) override {}
+            double getTailLengthSeconds() const override { return 0.; }
+            bool acceptsMidi() const override { return false; }
+            bool producesMidi() const override { return false; }
+            AudioProcessorEditor* createEditor() override { return nullptr; }
+            bool hasEditor() const override { return false; }
+            int getNumPrograms() override { return 1; }
+            int getCurrentProgram() override { return 0; }
+            void setCurrentProgram(int) override {}
+            const String getProgramName(int) override { return {}; }
+            void changeProgramName(int,const String&) override {}
+            void getStateInformation(MemoryBlock&) override {}
+            void setStateInformation(const void*,int) override {}
+        };
+        Chain chain;
+        chain.rate = 48000;
+        chain.block = 64;
+        for (int i=0;i<2;++i) {
+            auto& node = chain.nodes.emplace_back();
+            node.plugin = std::make_unique<Passthrough>();
+            node.effect.source = hostInput;
+        }
+        auto& leftEffect = chain.nodes[0].effect;
+        leftEffect.mode = RouteMode::left;
+        leftEffect.inputGain = -120;
+        leftEffect.outputGain = -60;
+        chain.prepareRouting();
+        AudioBuffer<float> signal(2,64);
+        const auto gainMatches = [](float x,float y) { return std::abs(x-y)<1.e-6f; };
+        const auto render = [&] {
+            for (int i=0;i<64;++i) {
+                signal.setSample(0,i,.25f);
+                signal.setSample(1,i,-.125f);
+            }
+            return chain.render(signal,64,true,true);
+        };
+        const float trimmedIn = .25f*.25118864f;     // -12 dB
+        const float trimmedOut = trimmedIn*.50118723f; // -6 dB
+        const float expectedLeft = .5f*(trimmedOut+.25f);
+        if (!render() || !gainMatches(chain.meters[0].in.load(),trimmedIn)
+            || !gainMatches(chain.meters[0].out.load(),trimmedOut)
+            || !gainMatches(chain.meters[1].in.load(),.25f) || !gainMatches(chain.meters[1].out.load(),.25f)) return 138;
+        for (int i=0;i<64;++i)
+            if (!gainMatches(signal.getSample(0,i),expectedLeft) || signal.getSample(1,i)!=-.125f) return 139;
+
+        // The OUT ramp changes only the left branch; 5 ms at 48 kHz is 240 frames.
+        chain.gains[0].out.target.store(1.f);
+        const float targetLeft = .5f*(trimmedIn+.25f);
+        if (!render() || signal.getSample(0,0)<=expectedLeft || signal.getSample(0,63)>=targetLeft
+            || signal.getSample(1,63)!=-.125f) return 140;
+        for (int i=0;i<3;++i) if (!render()) return 141;
+        if (!gainMatches(signal.getSample(0,63),targetLeft)) return 142;
+
+        leftEffect.bypass = true;
+        if (!render()) return 143;
+        for (int i=0;i<64;++i)
+            if (signal.getSample(0,i)!=.25f || signal.getSample(1,i)!=-.125f) return 144;
+    }
+    {
         Chain chain;
         chain.rate = 48000;
         chain.ends = {0,1};
