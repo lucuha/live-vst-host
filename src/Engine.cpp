@@ -871,13 +871,20 @@ String LiveEngine::addPlugin(const File& f) {
     if (impl->working->nodes.size() >= maxEffects) return "32 effects maximum";
     OwnedArray<PluginDescription> types;
     impl->formats.getFormat(0)->findAllTypesForFile(types,f.getFullPathName());
+    String firstError;
     for (auto* desc : types) {
-        if (desc->isInstrument || desc->numInputChannels < 1 || desc->numOutputChannels < 1) continue;
+        // JUCE's VST3 moduleinfo.json scan reports 0/0 for unknown channel counts.
+        // For that case let make() validate the actual instance's buses.
+        const bool unknownChannels = desc->numInputChannels == 0 && desc->numOutputChannels == 0;
+        if (desc->isInstrument || (!unknownChannels
+            && (desc->numInputChannels < 1 || desc->numOutputChannels < 1))) continue;
         auto patch = impl->working->snapshot();
         patch.push_back({*desc,{},false});
-        return impl->replace(std::move(patch));
+        auto error = impl->replace(std::move(patch));
+        if (error.isEmpty() || !unknownChannels) return error;
+        if (firstError.isEmpty()) firstError = std::move(error);
     }
-    return "No compatible audio effect in " + f.getFileName();
+    return firstError.isNotEmpty() ? firstError : "No compatible audio effect in " + f.getFileName();
 }
 String LiveEngine::movePlugin(int i, int delta) {
     auto patch = impl->working->snapshot();
