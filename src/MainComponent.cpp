@@ -75,6 +75,8 @@ struct FxRow final : Component
         for (auto* b : { &toggle, &edit, &midi, &route, &up, &down, &remove })
             addAndMakeVisible (*b);
         style (remove, key, red);
+        addAndMakeVisible (inputGain);
+        addAndMakeVisible (outputGain);
         addChildComponent (inputLevel);
         addChildComponent (outputLevel);
     }
@@ -100,6 +102,9 @@ struct FxRow final : Component
         edit.setBounds (controls.removeFromRight (60).reduced (2));
         title.setBounds (line.removeFromTop (23));
         delay.setBounds (line.removeFromTop (19));
+        auto gains = line.removeFromBottom (26);
+        inputGain.setBounds (gains.removeFromLeft (gains.getWidth()/2).reduced (2,1));
+        outputGain.setBounds (gains.reduced (2,1));
         if (inputLevel.isVisible())
         {
             auto meterLine = line.removeFromBottom (22);
@@ -115,6 +120,7 @@ struct FxRow final : Component
     }
     Label title, delay, midiState;
     Meter inputLevel { "IN" }, outputLevel { "OUT" };
+    TextButton inputGain { "IN 0.0 dB" }, outputGain { "OUT 0.0 dB" };
     TextButton toggle, edit { "Edit" }, midi { "MIDI" }, route { "Route" }, up { "Up" }, down { "Down" }, remove { "Remove" };
 };
 
@@ -582,6 +588,29 @@ private:
         refreshBank();
     }
 
+    void effectGain (int index, bool inputSide, Component& anchor)
+    {
+        if (!rackIsCurrent()) return;
+        const auto fx = engine.plugins();
+        if (!isPositiveAndBelow (index,(int)fx.size())) return;
+        const auto serial = engine.chainSerial();
+        const auto& node = fx[(size_t)index];
+        auto slider = std::make_unique<Slider> (Slider::LinearHorizontal,Slider::TextBoxRight);
+        slider->setSize (320,56);
+        slider->setTitle (inputSide ? "Effect input gain" : "Effect output gain");
+        slider->setTextBoxStyle (Slider::TextBoxRight,false,82,24);
+        slider->setTextValueSuffix (" dB");
+        slider->setRange (LiveEngine::minReturnLevel*0.1,LiveEngine::maxReturnLevel*0.1,0.1);
+        slider->setDoubleClickReturnValue (true,0.0);
+        slider->setValue ((inputSide ? node.inputGain : node.outputGain)*0.1,dontSendNotification);
+        slider->onValueChange = [safe = SafePointer<LivePanel>(this),index,inputSide,serial,raw = slider.get()] {
+            if (!safe || !safe->engine.isCurrentChain (serial)) return;
+            safe->report (safe->engine.setEffectGain (index,inputSide,roundToInt(raw->getValue()*10)),
+                          "Effect gain changed. Save to keep it.");
+        };
+        CallOutBox::launchAsynchronously (std::move(slider),anchor.getScreenBounds(),nullptr);
+    }
+
     void routingMenu (int index, Component& anchor)
     {
         using Mode = LiveEngine::RouteMode;
@@ -706,7 +735,7 @@ private:
 
     void positionRows()
     {
-        const int rowHeight = showFxMeters.getToggleState() ? 126 : 104;
+        const int rowHeight = showFxMeters.getToggleState() ? 152 : 130;
         rack.setSize (jmax (1, viewport.getWidth() - viewport.getScrollBarThickness() - 3),
                       jmax (1, (int) rows.size() * rowHeight));
         int y = 0;
@@ -733,6 +762,8 @@ private:
             auto& row = *rows.emplace_back (std::make_unique<FxRow>());
             rack.addAndMakeVisible (row);
             row.edit.onClick = [this, index] { if (!rackIsCurrent()) return; report (engine.openEditor (index)); };
+            row.inputGain.onClick = [this,index] { effectGain(index,true,rows[(size_t)index]->inputGain); };
+            row.outputGain.onClick = [this,index] { effectGain(index,false,rows[(size_t)index]->outputGain); };
             row.route.onClick = [this, index] { if (!rackIsCurrent()) return; routingMenu (index,rows[(size_t) index]->route); };
             row.midi.onClick = [this, index] { if (!rackIsCurrent()) return; midiMenu (index); };
             row.up.onClick = [this, index] { if (!rackIsCurrent()) return; report (engine.movePlugin (index, -1)); };
@@ -750,6 +781,10 @@ private:
             auto& row = *rows[i];
             const auto& fx = plugins[i];
             row.setMeters (showFxMeters.getToggleState());
+            row.inputGain.setButtonText ("IN " + String(fx.inputGain*0.1,1) + " dB");
+            row.outputGain.setButtonText ("OUT " + String(fx.outputGain*0.1,1) + " dB");
+            row.inputGain.setTitle ("Input gain for " + fx.name);
+            row.outputGain.setTitle ("Output gain for " + fx.name);
             if (changed) { row.inputLevel.reset(); row.outputLevel.reset(); }
             row.title.setText (String ((int) i + 1) + "   " + fx.name, dontSendNotification);
             row.edit.setTitle ("Open effect " + String ((int) i + 1) + " " + fx.name + " editor");

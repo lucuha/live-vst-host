@@ -64,6 +64,8 @@ struct Effect {
     int source = LiveEngine::previousEffect;
     LiveEngine::RouteMode mode = LiveEngine::RouteMode::stereo;
     int returnLevel = 0; // Tenths of a dB, applied only to parallel returns.
+    int inputGain = 0, outputGain = 0;
+    bool simpleEditor = false;
 };
 using Patch = std::vector<Effect>;
 int routeSource(int index,int source) { return source==LiveEngine::previousEffect ? index-1 : source; }
@@ -100,6 +102,33 @@ bool finiteSignal(const AudioBuffer<float>& buffer,int first,int channels,int fr
     }
     return true;
 }
+struct FxGain {
+    std::atomic<float> target{1.f};
+    SmoothedValue<float> ramp;
+    static float linear(int db10) { return Decibels::decibelsToGain(float(db10)*.1f); }
+    void init(double rate,int db10) {
+        const auto g = linear(db10);
+        target.store(g,std::memory_order_relaxed);
+        ramp.reset(rate,.005);
+        ramp.setCurrentAndTargetValue(g);
+    }
+    void apply(AudioBuffer<float>& buffer,int first,int channels,int frames) {
+        ramp.setTargetValue(target.load(std::memory_order_relaxed));
+        if (!ramp.isSmoothing()) {
+            const auto g = ramp.getCurrentValue();
+            if (g!=1.f) for (int c=first;c<first+channels;++c) buffer.applyGain(c,0,frames,g);
+            return;
+        }
+        auto* left = buffer.getWritePointer(first);
+        auto* right = channels==2 ? buffer.getWritePointer(first+1) : nullptr;
+        for (int i=0;i<frames;++i) {
+            const auto g = ramp.getNextValue();
+            left[i]*=g;
+            if (right) right[i]*=g;
+        }
+    }
+};
+struct EffectGains { FxGain in, out; };
 struct Chain {
     std::uint64_t id = 0;
     std::vector<Node> nodes;
@@ -110,6 +139,7 @@ struct Chain {
     bool parallel = false, compensate = false;
     struct MeterPeaks { std::atomic<float> in{}, out{}; };
     std::array<MeterPeaks,maxEffects> meters;
+    std::array<EffectGains,maxEffects> gains;
     std::array<std::atomic<float>,maxEffects> returnTarget{};
     std::array<SmoothedValue<float>,maxEffects> returnGain;
     static_assert(std::atomic<float>::is_always_lock_free);
@@ -214,7 +244,7 @@ struct Chain {
         // VST3 getState is a UI-thread call. Only explicit edits and saves
         // snapshot a live processor; MIDI recall never serialises a plug-in.
         for (auto& n : nodes) {
-            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings, n.effect.source, n.effect.mode, n.effect.returnLevel});
+            p.push_back({n.effect.desc, {}, n.effect.bypass, n.effect.bindings, n.effect.source, n.effect.mode, n.effect.returnLevel, n.effect.inputGain, n.effect.outputGain, n.effect.simpleEditor});
             for (auto& binding : p.back().bindings)
                 if (auto* param = hosted(*n.plugin,binding.id))
                     binding.savedValue = jlimit(0.f,1.f,live::finiteOrZero(param->getValue()));
@@ -233,6 +263,8 @@ struct Chain {
         bool needsMono = false;
         for (int i=0; i<int(nodes.size()); ++i) {
             const auto& effect = nodes[size_t(i)].effect;
+            gains[size_t(i)].in.init(rate,effect.inputGain);
+            gains[size_t(i)].out.init(rate,effect.outputGain);
             const int source = routeSource(i,effect.source);
             if (source>=0) feeds[size_t(source)] = true;
             parallel |= source!=i-1;
@@ -249,7 +281,7 @@ struct Chain {
             }
         }
     }
-    bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames,MeterPeaks* meter,bool validateOutput = false) {
+    bool renderNode(Node& n,AudioBuffer<float>& buffer,int frames,MeterPeaks* meter,bool validateOutput = false,EffectGains* trim = nullptr) {
         using M = LiveEngine::RouteMode;
         const auto mode = n.effect.mode;
         const int side = mode==M::left ? 0 : mode==M::right ? 1 : -1;
@@ -277,13 +309,15 @@ struct Chain {
         }
         float* channels[]{left,right};
         AudioBuffer<float> view(channels,std::max(inputs,outputs),frames);
+        if (trim) trim->in.apply(view,0,inputs,frames);
         if (meter) publishPeak(meter->in,signalPeak(view,0,inputs,frames));
         midi.clear();
         fx.processBlock(view,midi);
-        if (validateOutput && !finiteSignal(view,side==1 && outputs==2 ? 1 : 0,side<0 ? outputs : 1,frames))
-            return false;
-        if (meter) publishPeak(meter->out,signalPeak(view,side==1 && outputs==2 ? 1 : 0,
-                                                     side<0 ? outputs : 1,frames));
+        const int outFirst = side==1 && outputs==2 ? 1 : 0;
+        const int outCount = side<0 ? outputs : 1;
+        if (trim) trim->out.apply(view,outFirst,outCount,frames);
+        if (validateOutput && !finiteSignal(view,outFirst,outCount,frames)) return false;
+        if (meter) publishPeak(meter->out,signalPeak(view,outFirst,outCount,frames));
         if (outputs==1) FloatVectorOperations::copy(right,left,frames);
         if (side>=0) buffer.copyFrom(side,0,work,side,0,frames);
         return true;
@@ -292,7 +326,7 @@ struct Chain {
         bool ready = true;
         if (!parallel) {
             for (size_t i=0;i<nodes.size();++i) {
-                ready = renderNode(nodes[i],buffer,frames,collectMeters ? &meters[i] : nullptr,validateOutput) && ready;
+                ready = renderNode(nodes[i],buffer,frames,collectMeters ? &meters[i] : nullptr,validateOutput,&gains[i]) && ready;
                 if (validateOutput && !ready) return false;
             }
             return ready;
@@ -304,7 +338,7 @@ struct Chain {
             const auto& source = input<0 ? buffer : stages[size_t(input)];
             auto& out = stages[size_t(i)];
             for (int c=0;c<2;++c) out.copyFrom(c,0,source,c,0,frames);
-            ready = renderNode(node,out,frames,collectMeters ? &meters[size_t(i)] : nullptr,validateOutput) && ready;
+            ready = renderNode(node,out,frames,collectMeters ? &meters[size_t(i)] : nullptr,validateOutput,&gains[size_t(i)]) && ready;
             if (validateOutput && !ready) return false;
             if (align) {
                 using M = LiveEngine::RouteMode;
@@ -337,20 +371,45 @@ bool configure(AudioProcessor& fx) {
 }
 class EditorPanel final : public Component, private ComponentListener {
 public:
-    EditorPanel(AudioProcessorEditor* editor, std::function<void()> mute)
-        : content(editor), emergencyMute(std::move(mute)) {
+    EditorPanel(AudioPluginInstance& fx,bool& preferSimple,std::function<void()> mute)
+        : plugin(fx), simplePreference(preferSimple), emergencyMute(std::move(mute)) {
         addAndMakeVisible(button);
-        addAndMakeVisible(*content);
+        addAndMakeVisible(modeButton);
         button.onClick = emergencyMute;
-        content->addComponentListener(this);
-        setSize(std::max(154,content->getWidth()),content->getHeight()+34);
+        modeButton.setTitle("Switch between plug-in UI and parameter list");
+        modeButton.onClick = [this] { switchMode(!simple); };
+        switchMode(simplePreference);
     }
-    ~EditorPanel() override { content->removeComponentListener(this); }
+    ~EditorPanel() override { if (content) content->removeComponentListener(this); }
+    void switchMode(bool useSimple) {
+        if (content && simple==useSimple) return;
+        if (content) content->removeComponentListener(this);
+        content.reset(); // Close the native VST view before creating another editor.
+        if (!useSimple && plugin.hasEditor()) content.reset(plugin.createEditorAndMakeActive());
+        simple = !content;
+        if (simple) content = std::make_unique<GenericAudioProcessorEditor>(plugin);
+        simplePreference = simple;
+        modeButton.setButtonText(simple ? "Use plug-in UI" : "Use parameter list");
+        modeButton.setEnabled(plugin.hasEditor());
+        addAndMakeVisible(*content);
+        content->addComponentListener(this);
+        fitContent();
+        if (auto* window = findParentComponentOfClass<DocumentWindow>())
+            window->setResizable(content->isResizable(),false);
+        resized();
+    }
+    bool showsSimple() const { return simple; }
+    bool canResize() const { return content->isResizable(); }
     void resized() override {
         const ScopedValueSetter<bool> guard(layingOut,true);
         auto area = getLocalBounds();
-        button.setBounds(area.removeFromTop(34).reduced(3));
-        content->setBounds(area);
+        auto toolbar = area.removeFromTop(34);
+        button.setBounds(toolbar.removeFromLeft(toolbar.getWidth()/2).reduced(3));
+        modeButton.setBounds(toolbar.reduced(3));
+        if (content) {
+            if (simple || content->isResizable()) content->setBounds(area);
+            else content->setTopLeftPosition(area.getX(),area.getY());
+        }
     }
     bool keyPressed(const KeyPress& key) override {
         if (key!=KeyPress(KeyPress::escapeKey)) return false;
@@ -358,22 +417,26 @@ public:
         return true;
     }
 private:
-    void componentMovedOrResized(Component&, bool, bool sized) override {
-        if (sized && !layingOut) setSize(std::max(154,content->getWidth()),content->getHeight()+34);
+    void fitContent() {
+        setSize(std::max(285,content->getWidth()),content->getHeight()+34);
     }
-    bool layingOut = false;
+    void componentMovedOrResized(Component&, bool, bool sized) override {
+        if (sized && !layingOut) fitContent();
+    }
+    AudioPluginInstance& plugin;
+    bool& simplePreference;
+    bool layingOut = false, simple = false;
     std::unique_ptr<AudioProcessorEditor> content;
     std::function<void()> emergencyMute;
-    TextButton button{"Emergency mute"};
+    TextButton button{"Emergency mute"}, modeButton;
 };
 struct Editor final : DocumentWindow {
-    explicit Editor(AudioPluginInstance& fx,int row,std::function<void()> mute)
+    explicit Editor(AudioPluginInstance& fx,bool& simple,int row,std::function<void()> mute)
         : DocumentWindow(String(row+1) + "  " + fx.getName(), Colours::darkgrey, DocumentWindow::closeButton), plugin(&fx) {
         setUsingNativeTitleBar(true);
-        auto* content = fx.hasEditor() ? fx.createEditorAndMakeActive() : nullptr;
-        if (!content) content = new GenericAudioProcessorEditor(fx);
-        setResizable(content->isResizable(),false);
-        setContentOwned(new EditorPanel(content,std::move(mute)),true);
+        auto* panel = new EditorPanel(fx,simple,std::move(mute));
+        setResizable(panel->canResize(),false);
+        setContentOwned(panel,true);
         centreWithSize(getWidth(),getHeight());
         setVisible(true);
     }
@@ -861,7 +924,7 @@ std::vector<LiveEngine::PluginInfo> LiveEngine::plugins() const {
         const auto& n = chain.nodes[i];
         const auto enabled = chain.ends.size()>1 && std::find(chain.ends.begin(),chain.ends.end(),int(i))!=chain.ends.end();
         list.push_back({n.effect.desc.name,n.effect.bypass,n.plugin->getLatencySamples(),
-                        n.effect.source,n.effect.mode,enabled,n.effect.returnLevel});
+                        n.effect.source,n.effect.mode,enabled,n.effect.returnLevel,n.effect.inputGain,n.effect.outputGain});
     }
     return list;
 }
@@ -932,6 +995,20 @@ String LiveEngine::setReturnLevel(int effect,int tenthsDb) {
     return {};
 }
 
+String LiveEngine::setEffectGain(int index,bool input,int db10) {
+    auto& chain = *impl->working;
+    if (!isPositiveAndBelow(index,int(chain.nodes.size())) || db10<minReturnLevel || db10>maxReturnLevel)
+        return "Invalid effect gain";
+    const auto i = size_t(index);
+    auto& effect = chain.nodes[i].effect;
+    auto& saved = input ? effect.inputGain : effect.outputGain;
+    if (saved==db10) return {};
+    if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
+    saved = db10;
+    auto& trim = input ? chain.gains[i].in : chain.gains[i].out;
+    trim.target.store(FxGain::linear(db10),std::memory_order_relaxed);
+    return {};
+}
 String LiveEngine::setBypass(int i, bool v) {
     auto patch = impl->working->snapshot();
     if (i<0 || i>=int(patch.size())) return "Select an effect";
@@ -942,12 +1019,13 @@ String LiveEngine::openEditor(int i) {
     auto& h = *impl;
     if (i<0 || i>=int(h.working->nodes.size())) return "Select an effect";
     if (auto error = detachPresetForEditing(); error.isNotEmpty()) return error;
-    auto& plugin = *h.working->nodes[size_t(i)].plugin;
+    auto& node = h.working->nodes[size_t(i)];
+    auto& plugin = *node.plugin;
     if (auto* editor = h.findEditor(&plugin)) {
         editor->setVisible(true);
         editor->toFront(true);
     } else {
-        auto window = std::make_unique<Editor>(plugin,i,[this] { setMuted(true); });
+        auto window = std::make_unique<Editor>(plugin,node.effect.simpleEditor,i,[this] { setMuted(true); });
         if (auto* display = Desktop::getInstance().getDisplays().getDisplayForRect(window->getBounds())) {
             const int offset = 26*int(h.editors.size()%8);
             const auto bounds = window->getBounds().translated(offset,offset);
@@ -1052,18 +1130,22 @@ String LiveEngine::savePreset(int slot,const String& name) {
     });
     const bool compensate = impl->working->compensate;
     const bool levels = std::any_of(patch.begin(),patch.end(),[](const auto& fx) { return fx.returnLevel!=0; });
-    xml.setAttribute("version",levels ? 4 : compensate ? 3 : routed ? 2 : 1);
+    const bool trims = std::any_of(patch.begin(),patch.end(),[](const auto& fx) { return fx.inputGain!=0 || fx.outputGain!=0 || fx.simpleEditor; });
+    xml.setAttribute("version",trims ? 5 : levels ? 4 : compensate ? 3 : routed ? 2 : 1);
     if (compensate) xml.setAttribute("pdc",1);
     xml.setAttribute("name",title);
     for (auto& e : patch) {
         auto* element = xml.createNewChildElement("effect");
         element->setAttribute("bypass",e.bypass);
         element->setAttribute("state",e.state.toBase64Encoding());
-        if (routed || compensate || levels) {
+        if (routed || compensate || levels || trims) {
             element->setAttribute("source",e.source);
             element->setAttribute("route",int(e.mode));
         }
         if (e.returnLevel!=0) element->setAttribute("returnDb10",e.returnLevel);
+        if (e.inputGain!=0) element->setAttribute("inDb10",e.inputGain);
+        if (e.outputGain!=0) element->setAttribute("outDb10",e.outputGain);
+        if (e.simpleEditor) element->setAttribute("simpleEditor",1);
         element->addChildElement(e.desc.createXml().release());
         for (auto& b : e.bindings) {
             auto* map = element->createNewChildElement("midi");
@@ -1095,9 +1177,10 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
     if (text.containsIgnoreCase("<!DOCTYPE") || text.containsIgnoreCase("<!ENTITY"))
         return "Unsupported preset XML";
     auto xml = parseXML(text);
-    if (!xml || !xml->hasTagName("LIVE_PRESET") || (!xml->compareAttribute("version","1") && !xml->compareAttribute("version","2") && !xml->compareAttribute("version","3") && !xml->compareAttribute("version","4")))
+    if (!xml || !xml->hasTagName("LIVE_PRESET") || (!xml->compareAttribute("version","1") && !xml->compareAttribute("version","2") && !xml->compareAttribute("version","3") && !xml->compareAttribute("version","4") && !xml->compareAttribute("version","5")))
         return "Invalid preset or unsupported version";
-    const bool levels = xml->compareAttribute("version","4");
+    const bool trims = xml->compareAttribute("version","5");
+    const bool levels = trims || xml->compareAttribute("version","4");
     const bool pdc = xml->compareAttribute("version","3") || (levels && xml->compareAttribute("pdc","1"));
     if ((pdc && !xml->compareAttribute("pdc","1")) || (!pdc && xml->hasAttribute("pdc")))
         return "Invalid PDC setting";
@@ -1128,6 +1211,19 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
             if (!levels || !decimal(level,LiveEngine::minReturnLevel,LiveEngine::maxReturnLevel))
                 return "Invalid return level";
             e.returnLevel = level.getIntValue();
+        }
+        auto readTrim = [&](const char* key,int& value) {
+            if (!child->hasAttribute(key)) return true;
+            const auto number = child->getStringAttribute(key);
+            if (!trims || !decimal(number,LiveEngine::minReturnLevel,LiveEngine::maxReturnLevel)) return false;
+            value = number.getIntValue();
+            return true;
+        };
+        if (!readTrim("inDb10",e.inputGain) || !readTrim("outDb10",e.outputGain))
+            return "Invalid effect gain";
+        if (child->hasAttribute("simpleEditor")) {
+            if (!trims || !child->compareAttribute("simpleEditor","1")) return "Invalid editor preference";
+            e.simpleEditor = true;
         }
         const auto state = child->getStringAttribute("state");
         if (state.getLargeIntValue() < 0 || state.getLargeIntValue() > state.length() ||
@@ -1226,6 +1322,73 @@ String LiveEngine::recall(int slot) {
 // Exercises the real device callback without opening a driver, instantiating
 // third-party plug-ins, showing an editor, or changing any saved settings.
 int LiveEngine::runOfflineTest() {
+    {
+        struct Passthrough final : AudioPluginInstance {
+            Passthrough() : AudioPluginInstance(BusesProperties()
+                .withInput("In",AudioChannelSet::stereo(),true)
+                .withOutput("Out",AudioChannelSet::stereo(),true)) {}
+            void fillInPluginDescription(PluginDescription&) const override {}
+            const String getName() const override { return "Passthrough"; }
+            void prepareToPlay(double,int) override {}
+            void releaseResources() override {}
+            void processBlock(AudioBuffer<float>&,MidiBuffer&) override {}
+            double getTailLengthSeconds() const override { return 0.; }
+            bool acceptsMidi() const override { return false; }
+            bool producesMidi() const override { return false; }
+            AudioProcessorEditor* createEditor() override { return nullptr; }
+            bool hasEditor() const override { return false; }
+            int getNumPrograms() override { return 1; }
+            int getCurrentProgram() override { return 0; }
+            void setCurrentProgram(int) override {}
+            const String getProgramName(int) override { return {}; }
+            void changeProgramName(int,const String&) override {}
+            void getStateInformation(MemoryBlock&) override {}
+            void setStateInformation(const void*,int) override {}
+        };
+        Chain chain;
+        chain.rate = 48000;
+        chain.block = 64;
+        for (int i=0;i<2;++i) {
+            auto& node = chain.nodes.emplace_back();
+            node.plugin = std::make_unique<Passthrough>();
+            node.effect.source = hostInput;
+        }
+        auto& leftEffect = chain.nodes[0].effect;
+        leftEffect.mode = RouteMode::left;
+        leftEffect.inputGain = -120;
+        leftEffect.outputGain = -60;
+        chain.prepareRouting();
+        AudioBuffer<float> signal(2,64);
+        const auto gainMatches = [](float x,float y) { return std::abs(x-y)<1.e-6f; };
+        const auto render = [&] {
+            for (int i=0;i<64;++i) {
+                signal.setSample(0,i,.25f);
+                signal.setSample(1,i,-.125f);
+            }
+            return chain.render(signal,64,true,true);
+        };
+        const float trimmedIn = .25f*.25118864f;     // -12 dB
+        const float trimmedOut = trimmedIn*.50118723f; // -6 dB
+        const float expectedLeft = .5f*(trimmedOut+.25f);
+        if (!render() || !gainMatches(chain.meters[0].in.load(),trimmedIn)
+            || !gainMatches(chain.meters[0].out.load(),trimmedOut)
+            || !gainMatches(chain.meters[1].in.load(),.25f) || !gainMatches(chain.meters[1].out.load(),.25f)) return 138;
+        for (int i=0;i<64;++i)
+            if (!gainMatches(signal.getSample(0,i),expectedLeft) || signal.getSample(1,i)!=-.125f) return 139;
+
+        // The OUT ramp changes only the left branch; 5 ms at 48 kHz is 240 frames.
+        chain.gains[0].out.target.store(1.f);
+        const float targetLeft = .5f*(trimmedIn+.25f);
+        if (!render() || signal.getSample(0,0)<=expectedLeft || signal.getSample(0,63)>=targetLeft
+            || signal.getSample(1,63)!=-.125f) return 140;
+        for (int i=0;i<3;++i) if (!render()) return 141;
+        if (!gainMatches(signal.getSample(0,63),targetLeft)) return 142;
+
+        leftEffect.bypass = true;
+        if (!render()) return 143;
+        for (int i=0;i<64;++i)
+            if (signal.getSample(0,i)!=.25f || signal.getSample(1,i)!=-.125f) return 144;
+    }
     {
         Chain chain;
         chain.rate = 48000;
@@ -1497,6 +1660,16 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     const auto activePeaks = host.takeEffectPeaks(0);
     if (std::abs(activePeaks.in-.1f)>1.e-4f || activePeaks.out<=0.f
         || host.takeEffectPeaks(0).in!=0.f) return 100;
+    if (host.setEffectGain(0,true,-120).isNotEmpty() || host.setEffectGain(0,false,-60).isNotEmpty()
+        || host.setEffectGain(0,false,121).isEmpty() || !render()) return 106;
+    const auto changedPeaks = host.takeEffectPeaks(0);
+    // The IN max includes the initial ramp; inspect the steady-state next pass.
+    if (!render() || changedPeaks.out<=0.f ||
+        std::abs(host.takeEffectPeaks(0).in-.1f*FxGain::linear(-120))>1.e-4f) return 107;
+    if (host.savePreset(126,"Trim").isNotEmpty() || host.preload(126).isNotEmpty()
+        || host.recall(126).isNotEmpty() || !render()
+        || host.plugins()[0].inputGain!=-120 || host.plugins()[0].outputGain!=-60) return 108;
+    if (host.setEffectGain(0,true,0).isNotEmpty() || host.setEffectGain(0,false,0).isNotEmpty()) return 109;
     host.setEffectMeters(false);
     auto targets = host.midiTargets(0);
     auto chosen = std::find_if(targets.begin(),targets.end(),[&](const auto& t) {
@@ -1535,7 +1708,7 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     if (host.exportPreset(0,file).isNotEmpty() || file.loadFileAsString()!=saved ||
         host.exportPreset(0,file).isEmpty() || host.importPreset(0,file).isEmpty()) return 29;
     auto* before = h.slots[0];
-    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"5\" name=\"bad\"/>") ||
+    if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"6\" name=\"bad\"/>") ||
         host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
         h.testFile.loadFileAsString()!=saved || host.activeSlot()!=0) return 30;
     if (tested.isNotEmpty()) {
@@ -1650,6 +1823,16 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
     auto* second = h.findEditor(h.working->nodes[1].plugin.get());
     auto* third = h.findEditor(h.working->nodes[2].plugin.get());
     if (!first || !second || !third || !first->isVisible() || !second->isVisible() || !third->isVisible()) return 69;
+    auto& panel = *static_cast<EditorPanel*>(first->getContentComponent());
+    auto& otherPanel = *static_cast<EditorPanel*>(second->getContentComponent());
+    const bool otherMode = otherPanel.showsSimple();
+    panel.switchMode(true);
+    if (!panel.showsSimple() || !h.working->nodes[0].effect.simpleEditor
+        || otherPanel.showsSimple()!=otherMode || h.editors.size()!=3) return 110;
+    if (host.savePreset(126,"Simple UI").isNotEmpty() || host.preload(126).isNotEmpty()
+        || !h.slots[126]->nodes[0].effect.simpleEditor) return 111;
+    panel.switchMode(false);
+    if (first->plugin->hasEditor() && panel.showsSimple()) return 112;
     second->closeButtonPressed();
     if (!first->isVisible() || second->isVisible() || !third->isVisible()) return 70;
     if (host.openEditor(1).isNotEmpty() || h.editors.size()!=3 || !second->isVisible()) return 71;
