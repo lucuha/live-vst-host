@@ -855,7 +855,8 @@ private:
         // Device changes can invalidate preloaded chains without a preset change.
         if (bankNeedsRefresh()) refreshBank();
         const auto hz = engine.sampleRate();
-        const String chainState = hz <= 0 ? "Offline" : !applied ? "Switching" : engine.muted() ? "Muted" : "Live";
+        const bool failed = engine.activeRenderFailed();
+        const String chainState = hz <= 0 ? "Offline" : failed ? "VST error" : !applied ? "Switching" : engine.muted() ? "Muted" : "Live";
         current.setText (lastSlot >= 0 ? chainState + "  B" + String (lastSlot / 8 + 1) + "  " + pc (lastSlot) + "  " + engine.presetName (lastSlot)
                                        : chainState + "   /   Live chain", dontSendNotification);
         transport.setText (hz > 0 ? String (hz / 1000.0, 1) + " kHz  /  " + String (engine.blockSize()) + " smp"
@@ -867,7 +868,7 @@ private:
         latency.setText (estimate (engine.deviceLatency(), engine.pluginLatency(), hz), dontSendNotification);
         const auto state = engine.status();
         if (state != lastEngineStatus) {
-            if (state.startsWith ("PC ") || lastEngineStatus.startsWith ("PC ")) messageTicks = 0;
+            if (failed || state.startsWith ("PC ") || lastEngineStatus.startsWith ("PC ")) messageTicks = 0;
             lastEngineStatus = state;
         }
         if (messageTicks == 0)
