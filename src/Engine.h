@@ -27,7 +27,7 @@ public:
     std::uint64_t chainSerial() const;
     bool isCurrentChain(std::uint64_t) const;
     static int runOfflineTest();
-    static int runPluginTest(const juce::File& trustedPlugin);
+    static int runPluginTest(const juce::File& trustedPlugin,const juce::File& secondPlugin = {});
     LiveEngine();
     ~LiveEngine();
     LiveEngine(const LiveEngine&) = delete;

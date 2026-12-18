@@ -13,16 +13,26 @@ else()
   FetchContent_MakeAvailable(juce)
 endif()
 juce_add_gui_app(LiveVstHost PRODUCT_NAME "Live VST Host" COMPANY_NAME "lucuha")
-target_sources(LiveVstHost PRIVATE src/Main.cpp src/MainComponent.cpp src/Engine.cpp)
+target_sources(LiveVstHost PRIVATE src/Main.cpp src/MainComponent.cpp src/Engine.cpp src/PluginFile.cpp)
 target_compile_features(LiveVstHost PRIVATE cxx_std_20)
 target_compile_definitions(LiveVstHost PRIVATE
   JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}"
-  JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_VST=0
+  JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_VST=$<BOOL:${WIN32}>
   JUCE_WASAPI=1 JUCE_ASIO=$<BOOL:${LIVEHOST_ASIO}>
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+if(WIN32)
+  target_include_directories(LiveVstHost PRIVATE third_party/fst)
+endif()
 target_link_libraries(LiveVstHost PRIVATE juce::juce_audio_utils juce::juce_audio_processors
   juce::juce_gui_extra juce::juce_recommended_config_flags)
 if(BUILD_TESTING)
+  if(WIN32)
+    add_library(livehost_test_gain MODULE tests/legacy_gain.cpp)
+    target_include_directories(livehost_test_gain PRIVATE third_party/fst)
+    add_test(NAME legacy_dll_smoke COMMAND $<TARGET_FILE:LiveVstHost>
+             --plugin-smoke-test "$<TARGET_FILE:livehost_test_gain>")
+    set_tests_properties(legacy_dll_smoke PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
+  endif()
   add_executable(livehost_switch_test tests/switch_test.cpp)
   target_compile_features(livehost_switch_test PRIVATE cxx_std_20)
   if(MSVC)
@@ -37,6 +47,11 @@ if(BUILD_TESTING)
   if(LIVEHOST_TEST_PLUGIN)
     add_test(NAME plugin_smoke COMMAND $<TARGET_FILE:LiveVstHost>
              --plugin-smoke-test "${LIVEHOST_TEST_PLUGIN}")
+    if(WIN32)
+      add_test(NAME mixed_plugin_smoke COMMAND $<TARGET_FILE:LiveVstHost>
+               --mixed-plugin-test "$<TARGET_FILE:livehost_test_gain>" "${LIVEHOST_TEST_PLUGIN}")
+      set_tests_properties(mixed_plugin_smoke PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
+    endif()
     set_tests_properties(plugin_smoke PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
   endif()
 endif()

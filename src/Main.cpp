@@ -31,7 +31,13 @@ class LiveApp final : public juce::JUCEApplication
 public:
     const juce::String getApplicationName() override { return "Live VST Host"; }
     const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
-    bool moreThanOneInstanceAllowed() override { return false; }
+    bool moreThanOneInstanceAllowed() override
+    {
+        // An already-running stage instance must never swallow a CTest command.
+        const auto args = getCommandLineParameters().trim();
+        return args == "--ui-smoke-test" || args == "--engine-smoke-test"
+            || args.startsWith("--plugin-smoke-test ") || args.startsWith("--mixed-plugin-test ");
+    }
     void initialise (const juce::String& args) override
     {
         if (args.trim() == "--ui-smoke-test")
@@ -51,6 +57,15 @@ public:
             const auto path = args.fromFirstOccurrenceOf (" ", false, false).trim().unquoted();
             setApplicationReturnValue (juce::File::isAbsolutePath (path)
                                        ? LiveEngine::runPluginTest (juce::File (path)) : 20);
+            quit();
+            return;
+        }
+        if (args.startsWith("--mixed-plugin-test "))
+        {
+            auto files=getCommandLineParameterArray();
+            setApplicationReturnValue(files.size()==3 && juce::File::isAbsolutePath(files[1])
+                && juce::File::isAbsolutePath(files[2])
+                ? LiveEngine::runPluginTest(juce::File(files[1]),juce::File(files[2])) : 20);
             quit();
             return;
         }

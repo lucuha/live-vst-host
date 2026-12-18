@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 #include "Engine.h"
+#include "PluginFile.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <array>
 #include <cmath>
@@ -147,7 +148,7 @@ public:
         label (board, empty, 21, dim);
         label (board, slotTitle, 14, dim);
         empty.setJustificationType (Justification::centred);
-        empty.setText ("Drop a .vst3 file or bundle here", dontSendNotification);
+        empty.setText ("Drop a .vst3 or x64 VST2 .dll here", dontSendNotification);
         chainTitle.setText ("SIGNAL CHAIN", dontSendNotification);
         for (auto* b : { &previous, &next, &add, &settings, &mute, &save, &load, &prepare, &inputSend })
             board.addAndMakeVisible (*b);
@@ -389,7 +390,7 @@ public:
     bool isInterestedInFileDrag (const StringArray& files) override
     {
         for (auto& path : files)
-            if (path.endsWithIgnoreCase (".vst3")) return true;
+            if (hostfile::formatForPath(path).isNotEmpty()) return true;
         return false;
     }
     void fileDragEnter (const StringArray&, int, int) override { hover = true; repaint(); }
@@ -399,7 +400,7 @@ public:
         hover = false;
         repaint();
         for (const auto& path : files)
-            if (path.endsWithIgnoreCase (".vst3") && ! addFile (File (path))) break;
+            if (hostfile::formatForPath(path).isNotEmpty() && ! addFile (File (path))) break;
     }
 
 private:
@@ -407,7 +408,7 @@ private:
     {
         auto folder = File::getSpecialLocation (File::globalApplicationsDirectory)
                           .getChildFile ("Common Files/VST3");
-        chooser = std::make_unique<FileChooser> ("Select VST3 files or bundles", folder, "*.vst3", false);
+        chooser = std::make_unique<FileChooser> ("Select a trusted VST3 plug-in or VST2 DLL", folder, "*.vst3;*.dll", false);
         chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles
                             | FileBrowserComponent::canSelectDirectories | FileBrowserComponent::canSelectMultipleItems,
             [safe = SafePointer<LivePanel> (this)] (const FileChooser& dialog)
@@ -420,8 +421,8 @@ private:
 
     bool addFile (const File& file)
     {
-        if (! file.hasFileExtension ("vst3"))
-            return report ("Select a .vst3 file or bundle.");
+        if (hostfile::formatForPath(file.getFullPathName()).isEmpty())
+            return report ("Choose a VST3 plug-in or Windows x64 VST2 DLL.");
         return report (engine.addPlugin (file), "Added " + file.getFileName());
     }
 
@@ -535,7 +536,7 @@ private:
                     if (! importing)
                     {
                         safe->report (safe->engine.exportPreset (target, file, overwrite),
-                                      "Exported " + pc (target) + ". XML only; same VST3 paths required.");
+                                      "Exported " + pc (target) + ". XML only; same plug-in paths required.");
                         return;
                     }
                     if (safe->report (safe->engine.importPreset (target, file, overwrite),
@@ -547,7 +548,7 @@ private:
                     importing ? "Import to " + pc (target) + "?" : String ("Replace existing file?"),
                     importing ? "Replace any saved preset in " + pc (target)
                               + " with " + file.getFileName()
-                              + "? Only import trusted XML. This loads native VST3s from the original paths."
+                              + "? Only import trusted XML. This loads native plug-ins from the original paths."
                               : file.getFullPathName(),
                     importing ? "Import" : "Overwrite", "Cancel", safe.getComponent(),
                     ModalCallbackFunction::create (finish));
@@ -641,7 +642,7 @@ private:
         }
         if (index<0) menu = std::move(sends);
         else menu.addSubMenu ("Output sends",sends,index+1<count);
-        if (!menu.getNumItems()) { report ("Add a VST3 first."); return; }
+        if (!menu.getNumItems()) { report ("Add a VST first."); return; }
         menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&anchor),
             [safe = SafePointer<LivePanel> (this), button = SafePointer<Component> (&anchor),index,serial,fx] (int id)
             {
@@ -696,7 +697,7 @@ private:
         PopupMenu menu, choose, remove;
         if (targets.empty())
         {
-            report ("This effect has no automatable VST3 parameters.");
+            report ("This effect has no automatable parameters.");
             return;
         }
         menu.addItem (1, "Learn by turning a plug-in knob");
@@ -927,7 +928,7 @@ private:
     Label current, transport, device, statusLine, chainTitle, empty, bankTitle, latency, slotTitle;
     Meter inMeter { "IN" }, outMeter { "OUT" };
     TextButton previous { "<" }, next { ">" }, settings { "Setup (mutes)" }, mute,
-               add { "+  Add VST3" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };
+               add { "+  Add VST" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };
     ToggleButton autoResume { "Auto-resume" };
     ToggleButton showFxMeters { "FX meters" }, showLatency { "Latency" }, instant { "One-click recall (ready slots)" };
     ComboBox input;
@@ -961,7 +962,10 @@ int runUiSmokeTest()
 {
     LivePanel panel;
     if (! panel.isInterestedInFileDrag ({ "Test.VsT3" })
-        || panel.isInterestedInFileDrag ({ "Test.dll", "Track.wav" })) return 1;
+        #if JUCE_WINDOWS
+        || ! panel.isInterestedInFileDrag ({ "Test.DlL" })
+       #endif
+        || panel.isInterestedInFileDrag ({ "Test.dll.txt", "Track.wav" })) return 1;
     if (! estimate (128, 64, 48000).contains ("4.00 ms")
         || ! estimate (128, 64, 0).contains ("unavailable")) return 2;
     if (! panel.smokeCheck()) return 4;
