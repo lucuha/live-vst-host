@@ -167,6 +167,24 @@ public:
             refreshChain();
         };
         board.addAndMakeVisible (pdc);
+        board.addAndMakeVisible (licence);
+        licence.setTitle ("Software license and corresponding source");
+        licence.onClick = [] {
+            const auto version = JUCEApplication::getInstance()->getApplicationVersion();
+            const auto dialog = MessageBoxOptions()
+                .withIconType (MessageBoxIconType::InfoIcon)
+                .withTitle ("Live Guitar Host " + version)
+                .withMessage ("Copyright (C) 2026 lucuha. No warranty.\n"
+                              "Host code: GNU Affero General Public License v3.\n"
+                              "See LICENSE and NOTICE.md for license terms and third-party notices.\n"
+                              "VST and ASIO are trademarks of Steinberg Media Technologies GmbH.")
+                .withButton ("OK")
+                .withButton ("Source and licenses");
+            NativeMessageBox::showAsync (dialog, [version] (int result) {
+                if (result==1)
+                    URL ("https://github.com/lucuha/live-vst-host/releases/tag/v" + version).launchInDefaultBrowser();
+            });
+        };
         pdc.setTitle ("Align parallel paths using latency reported by VSTs");
         pdc.onClick = [this] {
             if (!engine.delayCompensationNeedsRefresh()) { changePdc (!engine.delayCompensation()); return; }
@@ -342,9 +360,10 @@ public:
             showFxMeters.setBounds (stats.removeFromLeft (110));
         else
             showFxMeters.setBounds (stats.removeFromRight (104));
-        latency.setBounds (stats);
         auto left = area.removeFromLeft (262);
         area.removeFromLeft (22);
+        licence.setBounds (stats.removeFromRight (82).reduced (2));
+        latency.setBounds (stats);
         auto bar = left.removeFromTop (42);
         previous.setBounds (bar.removeFromLeft (45).reduced (2));
         next.setBounds (bar.removeFromRight (45).reduced (2));
@@ -940,7 +959,7 @@ private:
     std::uint64_t rackSerial = 0;
     bool hover = false, lastApplied = false;
     std::array<bool, 8> bankReady{};
-    TextButton pdc { "PDC: Off" };
+    TextButton pdc { "PDC: Off" }, licence { "License" };
     TextButton inputSend { "Input sends" };
     TextButton importButton { "Import XML" }, exportButton { "Export XML" };
     std::unique_ptr<FileChooser> chooser;
