@@ -797,8 +797,8 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                 if (!autoResume.load() || gate.snapshot() != recoveryToken) {
                     recoveryToken = 0;
                 } else if (rendered && !incoming && source && channel == savedInput
-                           && ni == inputCount && no == outputCount && no > 0 && output[0]
-                           && (no == 1 || output[1])) {
+                           && ni == inputCount && no == outputCount && no > 0
+                           && std::all_of(output, output + no, [](const float* buffer) { return buffer != nullptr; })) {
                     const auto token = std::exchange(recoveryToken, 0u);
                     gate.enable(token);
                 }
@@ -1588,6 +1588,32 @@ int LiveEngine::runOfflineTest() {
     h.audioDeviceStopped();
     h.beginRoute(route,0);
     if (!process(.25f) || engine.muted() || h.current != h.slots[2]) return 83;
+
+    // A previous JUCE DEVICESETUP may explicitly select more outputs than
+    // the current stereo-only Setup dialog offers. The extra output stays
+    // silent, but its missing buffer must not unlock the live stereo pair.
+    auto multichannel = route;
+    multichannel.outputs = BigInteger(7);
+    h.beginRoute(multichannel,0);
+    engine.setMuted(false);
+    h.audioDeviceStopped();
+    h.beginRoute(multichannel,0);
+    left.fill(9.f);
+    right.fill(9.f);
+    float* incompleteOutputs[] = {left.data(),right.data(),nullptr};
+    h.audioDeviceIOCallbackWithContext(input,2,incompleteOutputs,3,frames,{});
+    const auto silentBuffer = [](const auto& audio) {
+        return std::all_of(audio.begin(),audio.end(),[](float sample) { return sample==0.f; });
+    };
+    if (!engine.muted() || !silentBuffer(left) || !silentBuffer(right)) return 138;
+
+    std::array<float,frames> extra{};
+    extra.fill(9.f);
+    float* readyOutputs[] = {left.data(),right.data(),extra.data()};
+    h.audioDeviceIOCallbackWithContext(input,2,readyOutputs,3,frames,{});
+    if (engine.muted() || !silentBuffer(extra)
+        || !std::all_of(left.begin(),left.end(),[](float sample) { return std::abs(sample-.25f)<1.e-6f; })
+        || left != right) return 139;
     h.audioDeviceStopped();
     return 0;
 }
