@@ -6,4 +6,4 @@ The three compatibility headers come from [FST 0.177.0](https://git.iem.at/zmoel
 
 These headers are used when building on Windows. The application uses the pre-existing JUCE VST format for processing and state; FST does not scan or load files itself.
 
-This project uses FST in every Windows build. If distributing the binary outside personal use, review GPL-3.0-or-later redistribution and source obligations for the combined host alongside JUCE/ASIO terms.
+This project uses FST in every Windows build. The combined distribution uses GPL version 3 for this component without removing the original GPL-3.0-or-later grant. See [the host's third-party notices](../../NOTICE.md) for the other components.

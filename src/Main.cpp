@@ -7,10 +7,11 @@
 
 namespace
 {
+constexpr auto productName = "Live Guitar Host";
 class StageWindow final : public juce::DocumentWindow
 {
 public:
-    StageWindow() : DocumentWindow ("Live VST Host", juce::Colour (0xff101516), allButtons)
+    StageWindow() : DocumentWindow (productName, juce::Colour (0xff101516), allButtons)
     {
         setUsingNativeTitleBar (true);
         setContentOwned (makeLivePanel().release(), true);
@@ -29,7 +30,7 @@ public:
 class LiveApp final : public juce::JUCEApplication
 {
 public:
-    const juce::String getApplicationName() override { return "Live VST Host"; }
+    const juce::String getApplicationName() override { return productName; }
     const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
     bool moreThanOneInstanceAllowed() override
     {
@@ -81,11 +82,25 @@ public:
             quit();
             return;
         }
+        // Prior releases use this JUCE lock name. The public title can change,
+        // but both versions still write the same preset and device files.
+        if (!legacySettingsLock.enter (0))
+        {
+            setApplicationReturnValue (1);
+            const auto dialog = juce::MessageBoxOptions()
+                .withIconType (juce::MessageBoxIconType::WarningIcon)
+                .withTitle (productName)
+                .withMessage ("Close the previous host before opening Live Guitar Host.")
+                .withButton ("OK");
+            juce::NativeMessageBox::showAsync (dialog, [this] (int) { quit(); });
+            return;
+        }
         window = std::make_unique<StageWindow>();
     }
 
     void shutdown() override { window.reset(); }
 private:
+    juce::InterProcessLock legacySettingsLock { "juceAppLock_Live VST Host" };
     std::unique_ptr<StageWindow> window;
 };
 }

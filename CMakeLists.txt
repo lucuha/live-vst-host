@@ -12,7 +12,7 @@ else()
     GIT_TAG e929d107f59a7d14d826236bbe66fcc4ee46fdc8)
   FetchContent_MakeAvailable(juce)
 endif()
-juce_add_gui_app(LiveVstHost PRODUCT_NAME "Live VST Host" COMPANY_NAME "lucuha")
+juce_add_gui_app(LiveVstHost PRODUCT_NAME "Live Guitar Host" COMPANY_NAME "lucuha")
 target_sources(LiveVstHost PRIVATE src/Main.cpp src/MainComponent.cpp src/Engine.cpp src/PluginFile.cpp)
 target_compile_features(LiveVstHost PRIVATE cxx_std_20)
 target_compile_definitions(LiveVstHost PRIVATE
