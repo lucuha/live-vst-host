@@ -540,6 +540,20 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
                 if (error.isEmpty()) error = "Cannot load " + e.desc.name;
                 return nullptr;
             }
+            if (e.desc.pluginFormatName=="VST") {
+                // A preset describes the old plug-in. Check the loaded instance before
+                // giving it that preset's native state, including after a same-path update.
+                const auto actual=p->getPluginDescription();
+                if (actual.isInstrument) {
+                    error="VST2 instruments are not supported: " + e.desc.name;
+                    return nullptr;
+                }
+                const auto savedId=e.desc.uniqueId!=0 ? e.desc.uniqueId : e.desc.deprecatedUid;
+                if (actual.uniqueId!=savedId) {
+                    error="VST2 plug-in ID changed: " + e.desc.name + ". Remove and re-add the effect.";
+                    return nullptr;
+                }
+            }
             if (!configure(*p)) { error = "Unsupported channel layout: " + e.desc.name; return nullptr; }
             p->setRateAndBufferSizeDetails(chain->rate,chain->block);
             if (e.state.getSize()) p->setStateInformation(e.state.getData(),static_cast<int>(e.state.getSize()));
@@ -1620,11 +1634,32 @@ int LiveEngine::runOfflineTest() {
 
 // Opt-in only: opening a plug-in executes its native code. The sandbox here is
 // for preset storage only, NOT for isolating untrusted plug-ins.
-int LiveEngine::runPluginTest(const File& trustedPlugin,const File& secondPlugin) {
+int LiveEngine::runLegacyRejectionTest(const File& effect,const File& instrument) {
+    TemporaryFile saved(".xml"), redirected(".xml");
+    LiveEngine host;
+    auto& h=*host.impl;
+    h.testFile=saved.getFile();
+    if (host.addPlugin(effect).isNotEmpty() || host.savePreset(0,"Effect").isNotEmpty()) return 170;
+    if (host.addPlugin(instrument).isEmpty() || host.plugins().size()!=1) return 171;
+    const auto original=saved.getFile().loadFileAsString();
+    auto xml=parseXML(original);
+    auto* entry=xml ? xml->getFirstChildElement() : nullptr;
+    auto* descriptor=entry ? entry->getFirstChildElement() : nullptr;
+    if (!descriptor) return 172;
+    descriptor->setAttribute("file",instrument.getFullPathName());
+    // Still looks like the original stereo effect in XML, but it is a synth.
+    if (!redirected.getFile().replaceWithText(xml->toString())
+        || !host.importPreset(0,redirected.getFile(),true).contains("VST2 instruments")
+        || saved.getFile().loadFileAsString()!=original || host.plugins().size()!=1) return 173;
+    return 0;
+}
+
+int LiveEngine::runPluginTest(const File& trustedPlugin,const File& secondPlugin,double sampleRate) {
     TemporaryFile temp(".xml");
     LiveEngine host;
     auto& h = *host.impl;
     h.testFile = temp.getFile();
+    h.rate.store(sampleRate);
     h.block.store(128);
     h.gate.started();
     h.a.setSize(2,128);
@@ -1636,8 +1671,8 @@ int LiveEngine::runPluginTest(const File& trustedPlugin,const File& secondPlugin
     float* outputs[] = {left.data(),right.data()};
     auto render = [&]() {
         float peak = 0.f;
-        for (int k=0; k<375; ++k) {
-            for (int j=0;j<128;++j) in[j]=.1f*std::sin(float(2.*MathConstants<double>::pi*220.*(128*k+j)/48000.));
+        for (int k=0; k<int(sampleRate/128.); ++k) {
+            for (int j=0;j<128;++j) in[j]=.1f*std::sin(float(2.*MathConstants<double>::pi*220.*(128*k+j)/sampleRate));
             h.audioDeviceIOCallbackWithContext(inputs,1,outputs,2,128,{});
             for (int c=0;c<2;++c) for (int j=0;j<128;++j) {
                 float sample = outputs[c][j];
@@ -1648,7 +1683,8 @@ int LiveEngine::runPluginTest(const File& trustedPlugin,const File& secondPlugin
         return peak>1.e-7f && !h.incoming && h.current==h.working;
     };
     if (!render()) return 22;
-    if (trustedPlugin.getFileNameWithoutExtension()=="livehost_test_gain") {
+    const auto usingGainFixture=trustedPlugin.getFileNameWithoutExtension()=="livehost_test_gain";
+    if (usingGainFixture) {
         // Check actual output rather than treating any non-silent host path as a pass.
         for (int i=0;i<128;++i)
             if (std::abs(left[i]-.5f*in[i])>1.e-6f || std::abs(right[i]-.5f*in[i])>1.e-6f) return 158;
@@ -1754,6 +1790,17 @@ int LiveEngine::runPluginTest(const File& trustedPlugin,const File& secondPlugin
     if (host.exportPreset(0,file).isNotEmpty() || file.loadFileAsString()!=saved ||
         host.exportPreset(0,file).isEmpty() || host.importPreset(0,file).isEmpty()) return 29;
     auto* before = h.slots[0];
+    if (usingGainFixture) {
+        auto xml=parseXML(saved);
+        auto* entry=xml ? xml->getFirstChildElement() : nullptr;
+        auto* descriptor=entry ? entry->getFirstChildElement() : nullptr;
+        if (!descriptor || entry->getStringAttribute("state").isEmpty()) return 174;
+        descriptor->setAttribute("uniqueId","4C684732");
+        descriptor->setAttribute("uid","4C684732");
+        if (!invalid.getFile().replaceWithText(xml->toString())
+            || !host.importPreset(0,invalid.getFile(),true).contains("VST2 plug-in ID changed")
+            || h.slots[0]!=before || h.testFile.loadFileAsString()!=saved || !render()) return 175;
+    }
     if (!invalid.getFile().replaceWithText("<LIVE_PRESET version=\"6\" name=\"bad\"/>") ||
         host.importPreset(0,invalid.getFile(),true).isEmpty() || h.slots[0]!=before ||
         h.testFile.loadFileAsString()!=saved || host.activeSlot()!=0) return 30;
@@ -1776,6 +1823,10 @@ int LiveEngine::runPluginTest(const File& trustedPlugin,const File& secondPlugin
     if (tested.isNotEmpty()) {
         auto* p = hosted(*h.working->nodes[0].plugin,tested);
         if (!p || std::abs(p->getValue()-midiValue(*p,32))>1.e-6f) return 44;
+        if (usingGainFixture)
+            for (int i=0;i<128;++i)
+                if (std::abs(left[i]-p->getValue()*in[i])>1.e-6f
+                    || std::abs(right[i]-p->getValue()*in[i])>1.e-6f) return 176;
         h.handleIncomingMidiMessage(nullptr,MidiMessage::controllerEvent(3,11,64));
         h.timerCallback();
         if (std::abs(p->getValue()-midiValue(*p,64))>1.e-6f) return 45;

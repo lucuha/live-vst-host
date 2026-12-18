@@ -409,8 +409,8 @@ enum { /* fstTimeInfo.flags */
   FST_FLAG(TransportPlaying,     1),
   FST_FLAG(TransportCycleActive, 2),
   FST_FLAG(TransportRecording,   3),
-  FST_FLAG(AutomationReading, 6),
-  FST_FLAG(AutomationWriting, 7),
+  FST_FLAG(AutomationWriting, 6),
+  FST_FLAG(AutomationReading, 7),
 
   FST_FLAG(NanosValid   ,  8),
   FST_FLAG(PpqPosValid  ,  9),
