@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "PluginFile.h"
 #include "RealtimeSwitch.h"
 #include "MidiControls.h"
 #include "DelayLine.h"
@@ -493,6 +494,9 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
 
     Impl() {
         formats.addFormat(std::make_unique<VST3PluginFormat>());
+       #if JUCE_WINDOWS
+        formats.addFormat(std::make_unique<VSTPluginFormat>());
+       #endif
         for (int i=0; i<slotCount; ++i) {
             auto f = preset(i);
             if (f.existsAsFile() && f.getSize() <= 64*1024*1024)
@@ -527,6 +531,10 @@ struct LiveEngine::Impl final : Timer, AudioIODeviceCallback, MidiInputCallback,
         chain->block = block.load();
         chain->midi.ensureSize(4096);
         for (auto& e : patch) {
+            if (e.desc.pluginFormatName=="VST") {
+                error=hostfile::checkLegacyDll(File(e.desc.fileOrIdentifier));
+                if (error.isNotEmpty()) return nullptr;
+            }
             auto p = formats.createPluginInstance(e.desc,chain->rate,chain->block,error);
             if (!p) {
                 if (error.isEmpty()) error = "Cannot load " + e.desc.name;
@@ -930,10 +938,18 @@ std::vector<LiveEngine::PluginInfo> LiveEngine::plugins() const {
 }
 
 String LiveEngine::addPlugin(const File& f) {
-    if (!f.exists() || !f.hasFileExtension("vst3")) return "Choose a .vst3 file or bundle";
+    const auto formatName=hostfile::formatForPath(f.getFullPathName());
+    if (!f.exists() || formatName.isEmpty()) return "Choose a VST3 or Windows x64 VST2 DLL";
+    if (formatName=="VST") {
+        if (auto error=hostfile::checkLegacyDll(f); error.isNotEmpty()) return error;
+    }
     if (impl->working->nodes.size() >= maxEffects) return "32 effects maximum";
     OwnedArray<PluginDescription> types;
-    impl->formats.getFormat(0)->findAllTypesForFile(types,f.getFullPathName());
+    for (auto* format : impl->formats.getFormats())
+        if (format->getName()==formatName) {
+            format->findAllTypesForFile(types,f.getFullPathName());
+            break;
+        }
     String firstError;
     for (auto* desc : types) {
         // JUCE's VST3 moduleinfo.json scan reports 0/0 for unknown channel counts.
@@ -1193,11 +1209,11 @@ String readSnapshot(const File& path, Patch& patch, String& name, String& text, 
         if (patch.size()>=maxEffects || !child->hasTagName("effect") || !desc ||
             child->getNumChildElements()>int(maxMidiBindings)+1 || !child->hasAttribute("state") ||
             !(child->compareAttribute("bypass","0") || child->compareAttribute("bypass","1")) ||
-            !e.desc.loadFromXml(*desc) || e.desc.pluginFormatName!="VST3" || e.desc.isInstrument ||
+            !e.desc.loadFromXml(*desc) || e.desc.pluginFormatName.isEmpty() || e.desc.isInstrument ||
             !File::isAbsolutePath(e.desc.fileOrIdentifier) ||
             e.desc.fileOrIdentifier.startsWith("\\\\") || e.desc.fileOrIdentifier.startsWith("//") ||
-            !File(e.desc.fileOrIdentifier).hasFileExtension("vst3") ||
-            (requirePlugin && !File(e.desc.fileOrIdentifier).exists())) return "Missing or invalid VST3 in preset";
+            hostfile::formatForPath(e.desc.fileOrIdentifier)!=e.desc.pluginFormatName ||
+            (requirePlugin && !File(e.desc.fileOrIdentifier).exists())) return "Missing or invalid VST plug-in in preset";
         if (pdc || levels || xml->compareAttribute("version","2")) {
             const auto source = child->getStringAttribute("source");
             const auto route = child->getStringAttribute("route");
@@ -1322,6 +1338,16 @@ String LiveEngine::recall(int slot) {
 // Exercises the real device callback without opening a driver, instantiating
 // third-party plug-ins, showing an editor, or changing any saved settings.
 int LiveEngine::runOfflineTest() {
+   #if JUCE_WINDOWS
+    // Inspect file headers only; do not instantiate either ordinary system DLL.
+    const auto windows=File::getSpecialLocation(File::windowsSystemDirectory).getParentDirectory();
+    auto ordinary=windows.getChildFile("System32/kernel32.dll");
+    if (hostfile::checkLegacyDll(ordinary).isEmpty()) return 163;
+    auto x86=windows.getChildFile("SysWOW64/kernel32.dll");
+    if (x86.existsAsFile() && !hostfile::checkLegacyDll(x86).contains("x64")) return 164;
+    TemporaryFile textDll(".dll");
+    if (!textDll.getFile().replaceWithText("not a PE image") || hostfile::checkLegacyDll(textDll.getFile()).isEmpty()) return 165;
+   #endif
     {
         struct Passthrough final : AudioPluginInstance {
             Passthrough() : AudioPluginInstance(BusesProperties()
@@ -1592,9 +1618,9 @@ int LiveEngine::runOfflineTest() {
     return 0;
 }
 
-// Opt-in only: opening a VST3 executes its native code. The sandbox here is
+// Opt-in only: opening a plug-in executes its native code. The sandbox here is
 // for preset storage only, NOT for isolating untrusted plug-ins.
-int LiveEngine::runPluginTest(const File& trustedPlugin) {
+int LiveEngine::runPluginTest(const File& trustedPlugin,const File& secondPlugin) {
     TemporaryFile temp(".xml");
     LiveEngine host;
     auto& h = *host.impl;
@@ -1622,6 +1648,26 @@ int LiveEngine::runPluginTest(const File& trustedPlugin) {
         return peak>1.e-7f && !h.incoming && h.current==h.working;
     };
     if (!render()) return 22;
+    if (trustedPlugin.getFileNameWithoutExtension()=="livehost_test_gain") {
+        // Check actual output rather than treating any non-silent host path as a pass.
+        for (int i=0;i<128;++i)
+            if (std::abs(left[i]-.5f*in[i])>1.e-6f || std::abs(right[i]-.5f*in[i])>1.e-6f) return 158;
+        if (host.midiTargets(0).empty()) return 159;
+    }
+    if (secondPlugin!=File()) {
+        if (host.addPlugin(secondPlugin).isNotEmpty() || !render()
+            || host.savePreset(0,"Mixed VST2 and VST3").isNotEmpty()) return 160;
+        const auto saved=h.testFile.loadFileAsString();
+        if (!saved.contains("format=\"VST\"") || !saved.contains("format=\"VST3\"")
+            || host.preload(0).isNotEmpty() || host.recall(0).isNotEmpty()
+            || host.plugins().size()!=2 || !render()) return 161;
+        TemporaryFile invalid(".xml");
+        if (!invalid.getFile().replaceWithText(saved.replace("format=\"VST\"","format=\"VST3\""))
+            || host.importPreset(1,invalid.getFile(),true).isEmpty()
+            || host.plugins().size()!=2 || !render()) return 162;
+        h.audioDeviceStopped();
+        return 0;
+    }
     {
         // Reject a suspended candidate without mixing its buffer or unpinning
         // the playing preset. The next control tick also restores rack/slot.
