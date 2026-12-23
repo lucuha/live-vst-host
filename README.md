@@ -128,3 +128,19 @@ MIDI チャンネルと CC 番号で判定します。複数の有効なポー�
 **PDC: Off** を押すと有効になります。初期値はオフで、オン／オフはプリセットに保存できます。枝が複数あるとき、各VSTが報告する処理遅延を使って終点と片側処理の素通し側を揃えます。短い経路は最長経路まで待ちます。VSTの意図したディレイや残響、別プリセット同士の時間差は補正しません。
 
 VSTの報告値が動作中に変わると補正は一時停止し、無補正で再生を続けます。**PDC: Paused** メニューから再準備またはオフにできます。補正用メモリは1チェーン1 MiB／準備済みチェーン全体16 MiBまでです。制限を超えるプリセットは読み込まず、現在のチェーンを維持します。PDCを含むXMLは旧版では開けません。
+
+### Windows exclusive input
+Keep the same input and output interface and use a sample rate supported by both
+endpoints when opening them together. Some USB interfaces report mono capture
+as supported but reject initialization. In exclusive mode the host retries that
+format failure with the input endpoint's native channel layout; only the
+requested logical input channels are passed to the engine. This does not turn
+on both guitar inputs, switch drivers/share mode, or alter the system format.
+A device in use, a disabled exclusive mode, or denied microphone access must
+still be resolved outside this fallback.
+
+For a test build on an idle Windows capture device, run
+`"Live Guitar Host.exe" --exclusive-input-check "<exact input device name>"`.
+This checks the input dropdown with no output or persistent configuration and
+returns zero only when one logical input is active in exclusive mode. It is
+deliberately not part of unattended CTest.
