@@ -6,7 +6,8 @@
 #endif
 
 #if LIVEHOST_EXCLUSIVE_INPUT_CHECK
-int runExclusiveInputSelectionCheck (const juce::String&);
+int runExclusiveInputSelectionCheck (const juce::String&, int rate, int frames);
+int runExclusiveCaptureStrideCheck();
 #endif
 
 namespace
@@ -41,7 +42,7 @@ public:
         // An already-running stage instance must never swallow a CTest command.
         const auto args = getCommandLineParameters().trim();
        #if LIVEHOST_EXCLUSIVE_INPUT_CHECK
-        if (args.startsWith ("--exclusive-input-check ")) return true;
+        if (args.startsWith ("--exclusive-input-check ") || args == "--exclusive-stride-check") return true;
        #endif
         return args == "--ui-smoke-test" || args == "--engine-smoke-test"
             || args.startsWith("--plugin-smoke-test ") || args.startsWith("--mixed-plugin-test ")
@@ -50,10 +51,17 @@ public:
     void initialise (const juce::String& args) override
     {
        #if LIVEHOST_EXCLUSIVE_INPUT_CHECK
+        if (args == "--exclusive-stride-check")
+        {
+            setApplicationReturnValue (runExclusiveCaptureStrideCheck());
+            quit();
+            return;
+        }
         if (args.startsWith ("--exclusive-input-check "))
         {
             const auto params = getCommandLineParameterArray();
-            setApplicationReturnValue (params.size() == 2 ? runExclusiveInputSelectionCheck (params[1]) : 30);
+            setApplicationReturnValue ((params.size() == 2 || params.size() == 4)
+                ? runExclusiveInputSelectionCheck (params[1], params.size() == 4 ? params[2].getIntValue() : 0, params.size() == 4 ? params[3].getIntValue() : 0) : 30);
             quit();
             return;
         }

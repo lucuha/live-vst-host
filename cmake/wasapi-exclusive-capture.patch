@@ -86,7 +86,7 @@
 +                                                           : initialiseStandardClient   (bufferSizeSamples, *format, initResult);
 +
 +        // Some exclusive capture drivers advertise mono PCM but cannot create
-+        // that endpoint. Retry once with the native layout, not a different
++        // that endpoint. Retry once with the native channel count or wider, not a different
 +        // rate, buffer, device, or share mode. channelMaps still selects only
 +        // the channels the host requested.
 +        if (! isInitialised && isCapture && isExclusiveMode (deviceMode)

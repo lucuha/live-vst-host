@@ -142,5 +142,6 @@ still be resolved outside this fallback.
 For a test build on an idle Windows capture device, run
 `"Live Guitar Host.exe" --exclusive-input-check "<exact input device name>"`.
 This checks the input dropdown with no output or persistent configuration and
-returns zero only when one logical input is active in exclusive mode. It is
+returns zero only when one logical input is active in exclusive mode. Optionally
+append the exact sample rate and buffer size, e.g. `96000 288`. It is
 deliberately not part of unattended CTest.
