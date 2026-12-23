@@ -5,6 +5,11 @@
  #define JUCE_APPLICATION_VERSION_STRING "0.1.0"
 #endif
 
+#if LIVEHOST_EXCLUSIVE_INPUT_CHECK
+int runExclusiveInputSelectionCheck (const juce::String&, int rate, int frames);
+int runExclusiveCaptureStrideCheck();
+#endif
+
 namespace
 {
 constexpr auto productName = "Live Guitar Host";
@@ -36,12 +41,31 @@ public:
     {
         // An already-running stage instance must never swallow a CTest command.
         const auto args = getCommandLineParameters().trim();
+       #if LIVEHOST_EXCLUSIVE_INPUT_CHECK
+        if (args.startsWith ("--exclusive-input-check ") || args == "--exclusive-stride-check") return true;
+       #endif
         return args == "--ui-smoke-test" || args == "--engine-smoke-test"
             || args.startsWith("--plugin-smoke-test ") || args.startsWith("--mixed-plugin-test ")
             || args.startsWith("--legacy-rejection-test ");
     }
     void initialise (const juce::String& args) override
     {
+       #if LIVEHOST_EXCLUSIVE_INPUT_CHECK
+        if (args == "--exclusive-stride-check")
+        {
+            setApplicationReturnValue (runExclusiveCaptureStrideCheck());
+            quit();
+            return;
+        }
+        if (args.startsWith ("--exclusive-input-check "))
+        {
+            const auto params = getCommandLineParameterArray();
+            setApplicationReturnValue ((params.size() == 2 || params.size() == 4)
+                ? runExclusiveInputSelectionCheck (params[1], params.size() == 4 ? params[2].getIntValue() : 0, params.size() == 4 ? params[3].getIntValue() : 0) : 30);
+            quit();
+            return;
+        }
+       #endif
         if (args.trim() == "--ui-smoke-test")
         {
             setApplicationReturnValue (runUiSmokeTest());

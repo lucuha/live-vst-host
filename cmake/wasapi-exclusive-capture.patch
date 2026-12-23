@@ -1,0 +1,117 @@
+--- a/native/juce_WASAPI_windows.cpp
++++ b/native/juce_WASAPI_windows.cpp
+@@ -466,7 +466,7 @@
+ 
+     bool isOk() const noexcept   { return defaultBufferSize > 0 && defaultSampleRate > 0; }
+ 
+-    bool openClient (const double newSampleRate, const BigInteger& newChannels, const int bufferSizeSamples)
++    bool openClient (const double newSampleRate, const BigInteger& newChannels, const int bufferSizeSamples, bool isCapture = false)
+     {
+         sampleRate = newSampleRate;
+         channels = newChannels;
+@@ -478,7 +478,7 @@
+ 
+         client = createClient();
+ 
+-        if (client == nullptr || ! tryInitialisingWithBufferSize (bufferSizeSamples))
++        if (client == nullptr || ! tryInitialisingWithBufferSize (bufferSizeSamples, isCapture))
+             return false;
+ 
+         delegate.deviceOpened (device);
+@@ -861,7 +861,7 @@
+         return false;
+     }
+ 
+-    bool initialiseStandardClient (int bufferSizeSamples, WAVEFORMATEXTENSIBLE format)
++    bool initialiseStandardClient (int bufferSizeSamples, WAVEFORMATEXTENSIBLE format, HRESULT& initResult)
+     {
+         REFERENCE_TIME defaultPeriod = 0, minPeriod = 0;
+ 
+@@ -870,17 +870,17 @@
+         if (isExclusiveMode (deviceMode) && bufferSizeSamples > 0)
+             defaultPeriod = jmax (minPeriod, samplesToRefTime (bufferSizeSamples, format.Format.nSamplesPerSec));
+ 
+-        for (;;)
+-        {
+-            GUID session;
++        for (int attempt = 0; attempt < 2; ++attempt)
++        {
+             auto hr = client->Initialize (isExclusiveMode (deviceMode) ? AUDCLNT_SHAREMODE_EXCLUSIVE
+                                                                        : AUDCLNT_SHAREMODE_SHARED,
+                                           getStreamFlags(),
+                                           defaultPeriod,
+                                           isExclusiveMode (deviceMode) ? defaultPeriod : 0,
+                                           (WAVEFORMATEX*) &format,
+-                                          &session);
+-
++                                          nullptr); // default audio session
++
++            initResult = hr;
+             if (check (hr))
+                 return true;
+ 
+@@ -892,9 +892,17 @@
+             if (! check (client->GetBufferSize (&numFrames)))
+                 break;
+ 
++            // Windows documents one retry on a freshly activated client.
++            // A driver returning the same alignment error twice must not hang
++            // the device selector or dereference a failed reactivation.
++            if (attempt != 0 || numFrames == 0)
++                return false;
++
+             // Recreate client
+             client = nullptr;
+             client = createClient();
++            if (client == nullptr)
++                return false;
+ 
+             defaultPeriod = samplesToRefTime ((int) numFrames, format.Format.nSamplesPerSec);
+         }
+@@ -902,15 +910,35 @@
+         return false;
+     }
+ 
+-    bool tryInitialisingWithBufferSize (int bufferSizeSamples)
++    bool tryInitialisingWithBufferSize (int bufferSizeSamples, bool isCapture)
+     {
+         auto format = findSupportedFormat (client, numChannels, sampleRate);
+ 
+         if (! format.has_value())
+             return false;
+ 
++        HRESULT initResult = S_OK;
+         auto isInitialised = isLowLatencyMode (deviceMode) ? initialiseLowLatencyClient (bufferSizeSamples, *format)
+-                                                           : initialiseStandardClient   (bufferSizeSamples, *format);
++                                                           : initialiseStandardClient   (bufferSizeSamples, *format, initResult);
++
++        // Some exclusive capture drivers advertise mono PCM but cannot create
++        // that endpoint. Retry once with the native channel count or wider, not a different
++        // rate, buffer, device, or share mode. channelMaps still selects only
++        // the channels the host requested.
++        if (! isInitialised && isCapture && isExclusiveMode (deviceMode)
++            && format->Format.nChannels < defaultNumChannels
++            && (initResult == MAKE_HRESULT (1, 0x889, 0x0f)  // ENDPOINT_CREATE_FAILED
++                || initResult == MAKE_HRESULT (1, 0x889, 0x08))) // UNSUPPORTED_FORMAT
++        {
++            client = nullptr;
++            client = createClient();
++            if (client != nullptr)
++                if (auto nativeFormat = findSupportedFormat (client, defaultNumChannels, sampleRate))
++                {
++                    format = nativeFormat;
++                    isInitialised = initialiseStandardClient (bufferSizeSamples, *format, initResult);
++                }
++        }
+ 
+         if (! isInitialised)
+             return false;
+@@ -941,7 +969,7 @@
+ 
+     bool open (double newSampleRate, const BigInteger& newChannels, int bufferSizeSamples)
+     {
+-        return openClient (newSampleRate, newChannels, bufferSizeSamples)
++        return openClient (newSampleRate, newChannels, bufferSizeSamples, true)
+                 && (numChannels == 0 || check (client->GetService (__uuidof (IAudioCaptureClient),
+                                                                    (void**) captureClient.resetAndGetPointerAddress())));
+     }
