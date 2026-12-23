@@ -27,15 +27,48 @@
      {
          REFERENCE_TIME defaultPeriod = 0, minPeriod = 0;
  
-@@ -881,6 +881,7 @@
-                                           (WAVEFORMATEX*) &format,
-                                           &session);
+@@ -870,17 +870,17 @@
+         if (isExclusiveMode (deviceMode) && bufferSizeSamples > 0)
+             defaultPeriod = jmax (minPeriod, samplesToRefTime (bufferSizeSamples, format.Format.nSamplesPerSec));
  
+-        for (;;)
+-        {
+-            GUID session;
++        for (int attempt = 0; attempt < 2; ++attempt)
++        {
+             auto hr = client->Initialize (isExclusiveMode (deviceMode) ? AUDCLNT_SHAREMODE_EXCLUSIVE
+                                                                        : AUDCLNT_SHAREMODE_SHARED,
+                                           getStreamFlags(),
+                                           defaultPeriod,
+                                           isExclusiveMode (deviceMode) ? defaultPeriod : 0,
+                                           (WAVEFORMATEX*) &format,
+-                                          &session);
+-
++                                          nullptr); // default audio session
++
 +            initResult = hr;
              if (check (hr))
                  return true;
  
-@@ -902,15 +903,35 @@
+@@ -892,9 +892,17 @@
+             if (! check (client->GetBufferSize (&numFrames)))
+                 break;
+ 
++            // Windows documents one retry on a freshly activated client.
++            // A driver returning the same alignment error twice must not hang
++            // the device selector or dereference a failed reactivation.
++            if (attempt != 0 || numFrames == 0)
++                return false;
++
+             // Recreate client
+             client = nullptr;
+             client = createClient();
++            if (client == nullptr)
++                return false;
+ 
+             defaultPeriod = samplesToRefTime ((int) numFrames, format.Format.nSamplesPerSec);
+         }
+@@ -902,15 +910,35 @@
          return false;
      }
  
@@ -73,7 +106,7 @@
  
          if (! isInitialised)
              return false;
-@@ -941,7 +962,7 @@
+@@ -941,7 +969,7 @@
  
      bool open (double newSampleRate, const BigInteger& newChannels, int bufferSizeSamples)
      {
