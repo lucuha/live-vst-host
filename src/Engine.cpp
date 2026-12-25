@@ -3,7 +3,9 @@
 #include "RealtimeSwitch.h"
 #include "MidiControls.h"
 #include "DelayLine.h"
+#include "FiniteSignal.h"
 #include <utility>
+#include <chrono>
 #include <initializer_list>
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
@@ -99,7 +101,7 @@ float signalPeak(const AudioBuffer<float>& buffer, int first, int channels, int 
 bool finiteSignal(const AudioBuffer<float>& buffer,int first,int channels,int frames) {
     for (int c=first;c<first+channels;++c) {
         const auto* samples = buffer.getReadPointer(c);
-        for (int i=0;i<frames;++i) if (!std::isfinite(samples[i])) return false;
+        if (!live::allFinite(samples,frames)) return false;
     }
     return true;
 }
@@ -1351,7 +1353,7 @@ String LiveEngine::recall(int slot) {
 
 // Exercises the real device callback without opening a driver, instantiating
 // third-party plug-ins, showing an editor, or changing any saved settings.
-int LiveEngine::runOfflineTest() {
+int LiveEngine::runOfflineTest(const String& benchmarkCsv) {
    #if JUCE_WINDOWS
     // Inspect file headers only; do not instantiate either ordinary system DLL.
     const auto windows=File::getSpecialLocation(File::windowsSystemDirectory).getParentDirectory();
@@ -1371,7 +1373,11 @@ int LiveEngine::runOfflineTest() {
             const String getName() const override { return "Passthrough"; }
             void prepareToPlay(double,int) override {}
             void releaseResources() override {}
-            void processBlock(AudioBuffer<float>&,MidiBuffer&) override {}
+            int poisonChannel=-1;
+            float poison=0.f;
+            void processBlock(AudioBuffer<float>& buf,MidiBuffer&) override {
+                if(poisonChannel>=0) buf.setSample(poisonChannel,buf.getNumSamples()-1,poison);
+            }
             double getTailLengthSeconds() const override { return 0.; }
             bool acceptsMidi() const override { return false; }
             bool producesMidi() const override { return false; }
@@ -1385,6 +1391,66 @@ int LiveEngine::runOfflineTest() {
             void getStateInformation(MemoryBlock&) override {}
             void setStateInformation(const void*,int) override {}
         };
+
+        if (!benchmarkCsv.isEmpty()) {
+            // Device-free reproduction of the host's active real-time callback.
+            LiveEngine host;
+            auto& h = *host.impl;
+            constexpr int frames=128;
+            std::array<float,frames> x{}, y{}, z{};
+            for(int i=0;i<frames;++i) x[i]=float((i*37)%61-30)/64.f;
+            const float* in[]{x.data()}; float* out[]{y.data(),z.data()};
+            String csv="stages,meters,block,median_ns_per_callback\n";
+            h.rate.store(48000); h.block.store(frames); h.a.setSize(2,frames); h.b.setSize(2,frames);
+            h.gate.enable(h.gate.started().after);
+            if(auto* prior=h.pending.take()) prior->pins.fetch_sub(1);
+            for(int count : {0,1,8}) for(bool meters : {false,true}) {
+                Chain c; c.rate=48000; c.block=frames;
+                for(int i=0;i<count;++i) c.nodes.emplace_back().plugin=std::make_unique<Passthrough>();
+                c.prepareRouting();
+                h.current=&c; h.effectMeters.store(meters);
+                std::array<double,9> times{};
+                for(int trial=-1;trial<9;++trial) {
+                    auto start=std::chrono::steady_clock::now();
+                    for(int k=0;k<4096;++k)
+                        h.audioDeviceIOCallbackWithContext(in,1,out,2,frames,{});
+                    auto end=std::chrono::steady_clock::now();
+                    if(y!=x || z!=x || h.activeRenderFailed.load()) return 208;
+                    if(trial>=0) times[trial]=std::chrono::duration<double,std::nano>(end-start).count()/4096.;
+                }
+                std::sort(times.begin(),times.end());
+                csv << count << "," << int(meters) << "," << frames << "," << String(times[4],2) << "\n";
+                h.current=nullptr;
+            }
+            return File(benchmarkCsv).replaceWithText(csv) ? 0 : 209;
+        }
+        // An invalid sample from an active processor must mute the whole block,
+        // even at a non-vector tail; it must not leak the dry path.
+        {
+            LiveEngine test;
+            auto& h=*test.impl;
+            constexpr int frames=37;
+            Chain probe; probe.rate=48000; probe.block=frames;
+            auto fx=std::make_unique<Passthrough>();
+            auto* source=fx.get(); probe.nodes.emplace_back().plugin=std::move(fx);
+            probe.prepareRouting(); h.rate.store(48000); h.block.store(frames);
+            h.a.setSize(2,frames); h.b.setSize(2,frames);
+            h.gate.enable(h.gate.started().after);
+            if(auto* prior=h.pending.take()) prior->pins.fetch_sub(1);
+            h.current=&probe;
+            std::array<float,frames> dry{},l{},r{}; dry.fill(.25f);
+            const float* in[]={dry.data()}; float* out[]={l.data(),r.data()};
+            for(int ch : {0,1}) for(float poison : {std::numeric_limits<float>::infinity(),
+                std::numeric_limits<float>::quiet_NaN()}) {
+                source->poisonChannel=ch; source->poison=poison;
+                h.audioDeviceIOCallbackWithContext(in,1,out,2,frames,{});
+                if(!h.activeRenderFailed.load() || l!=std::array<float,frames>{} || r!=l) return 210;
+            }
+            source->poisonChannel=-1;
+            h.audioDeviceIOCallbackWithContext(in,1,out,2,frames,{});
+            if(h.activeRenderFailed.load() || l!=dry || r!=dry) return 211;
+            h.current=nullptr;
+        }
         Chain chain;
         chain.rate = 48000;
         chain.block = 64;

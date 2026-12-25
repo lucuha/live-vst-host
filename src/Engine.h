@@ -26,7 +26,7 @@ public:
     void cancelMidiLearn();
     std::uint64_t chainSerial() const;
     bool isCurrentChain(std::uint64_t) const;
-    static int runOfflineTest();
+    static int runOfflineTest(const juce::String& benchmarkCsv = {});
     static int runPluginTest(const juce::File& trustedPlugin,const juce::File& secondPlugin = {},double sampleRate = 48000);
     static int runLegacyRejectionTest(const juce::File& effect,const juce::File& instrument);
     LiveEngine();

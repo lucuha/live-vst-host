@@ -44,7 +44,7 @@ public:
        #if LIVEHOST_EXCLUSIVE_INPUT_CHECK
         if (args.startsWith ("--exclusive-input-check ") || args == "--exclusive-stride-check") return true;
        #endif
-        return args == "--ui-smoke-test" || args == "--engine-smoke-test"
+        return args.startsWith("--offline-render-benchmark ") || args == "--ui-smoke-test" || args == "--engine-smoke-test"
             || args.startsWith("--plugin-smoke-test ") || args.startsWith("--mixed-plugin-test ")
             || args.startsWith("--legacy-rejection-test ");
     }
@@ -69,6 +69,13 @@ public:
         if (args.trim() == "--ui-smoke-test")
         {
             setApplicationReturnValue (runUiSmokeTest());
+            quit();
+            return;
+        }
+        if (args.startsWith("--offline-render-benchmark "))
+        {
+            const auto params = getCommandLineParameterArray();
+            setApplicationReturnValue(params.size()==2 ? LiveEngine::runOfflineTest(params[1]) : 207);
             quit();
             return;
         }

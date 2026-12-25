@@ -145,3 +145,8 @@ This checks the input dropdown with no output or persistent configuration and
 returns zero only when one logical input is active in exclusive mode. Optionally
 append the exact sample rate and buffer size, e.g. `96000 288`. It is
 deliberately not part of unattended CTest.
+
+## 0.6.2: リアルタイム処理の最適化
+
+各VST出力の異常値検査をSSE2で高速化。NaN/Inf発生時の安全な消音と正常復帰は従来通り。音色、既存設定、ルーティング、遅延補正は変更しない。
+48kHz/128サンプルのオフライン測定では、8段の軽量パススルーでメーターOFF 9.31→3.06 µs、ON 10.22→4.35 µs（6組の交互測定）。実機往復遅延・重いVST自体の処理時間とは異なる。詳細は [PERF-VALIDATION.md](PERF-VALIDATION.md)。
