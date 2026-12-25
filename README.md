@@ -150,3 +150,22 @@ deliberately not part of unattended CTest.
 
 各VST出力の異常値検査をSSE2で高速化。NaN/Inf発生時の安全な消音と正常復帰は従来通り。音色、既存設定、ルーティング、遅延補正は変更しない。
 48kHz/128サンプルのオフライン測定では、8段の軽量パススルーでメーターOFF 9.31→3.06 µs、ON 10.22→4.35 µs（6組の交互測定）。実機往復遅延・重いVST自体の処理時間とは異なる。詳細は [PERF-VALIDATION.md](PERF-VALIDATION.md)。
+
+### Native VST editor window sizing
+
+Resizable plug-in editors can now use the Windows native maximize/restore
+button and normal native resize borders. The host waits for the VST editor
+attachment negotiation instead of treating a temporary 10×10 VST wrapper as
+its preferred size. Minimum limits include the host toolbar and native window
+frame. Fixed-size editors are not enlarged; individual plug-ins may cap the
+editor size inside a larger maximized host window. Switching to the parameter
+list and back retains the previous native editor size when available. Closing
+and reopening the same editor instance retains its window.
+
+Validation: Harmonic Designer 0.5.4 in the host, isolated Windows desktop,
+100% DPI, 2048×1104 work area. Old initial client 285×91 clipped a 460×340
+view; new initial client 1150×794 contains 1150×760 view and 34-pixel toolbar.
+Minimum 460×374, native maximize/restore, multiple windows, parameter-list
+switch, generic-first native attachment, and close/reopen verified. Manual
+Windows Snap gestures, multiple monitor DPI changes, actual audio hardware
+and cross-session window-size persistence were not tested.

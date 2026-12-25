@@ -386,7 +386,11 @@ public:
     ~EditorPanel() override { if (content) content->removeComponentListener(this); }
     void switchMode(bool useSimple) {
         if (content && simple==useSimple) return;
-        if (content) content->removeComponentListener(this);
+        if (content) {
+            if (!simple && content->getWidth()>10 && content->getHeight()>10)
+                nativeSize = content->getLocalBounds();
+            content->removeComponentListener(this);
+        }
         content.reset(); // Close the native VST view before creating another editor.
         if (!useSimple && plugin.hasEditor()) content.reset(plugin.createEditorAndMakeActive());
         simple = !content;
@@ -394,24 +398,81 @@ public:
         simplePreference = simple;
         modeButton.setButtonText(simple ? "Use plug-in UI" : "Use parameter list");
         modeButton.setEnabled(plugin.hasEditor());
+        // Snapshot the requested editor dimensions before any native-peer
+        // recreation. Changing window styles can synchronously resize children.
+        const bool cached = !simple && !nativeSize.isEmpty() && content->isResizable();
+        const bool placeholder = !simple && content->getWidth()<=10 && content->getHeight()<=10;
+        const int wantedW = std::max(285,cached ? nativeSize.getWidth() : content->getWidth());
+        const int wantedH = (cached ? nativeSize.getHeight() : content->getHeight())+34;
+        auto* parentWindow = findParentComponentOfClass<DocumentWindow>();
+        // A newly created VST3 wrapper can advertise only 10x10 until it
+        // attaches. On the first generic-to-native switch rebuild the peer
+        // exactly like first opening, rather than forcing this placeholder.
+        const bool recreatePeer = parentWindow && placeholder && !cached && parentWindow->isOnDesktop();
+        if (recreatePeer) parentWindow->removeFromDesktop();
+        if (auto* window = parentWindow) {
+            const bool flexible = content->isResizable();
+            if (window->isFullScreen()) window->setFullScreen(false);
+            // Old bounds constraints belong to the previous mode.
+            window->setResizeLimits(1,1,16384,16384);
+            window->setTitleBarButtonsRequired(DocumentWindow::closeButton |
+                (flexible ? DocumentWindow::maximiseButton : 0),false);
+            window->setResizable(flexible,false);
+            window->setContentComponentSize(wantedW,wantedH);
+        }
+        setSize(wantedW,wantedH);
         addAndMakeVisible(*content);
         content->addComponentListener(this);
-        fitContent();
-        if (auto* window = findParentComponentOfClass<DocumentWindow>())
-            window->setResizable(content->isResizable(),false);
+        if (recreatePeer) {
+            // The title and resize flags changed while peerless.
+            parentWindow->setContentComponentSize(wantedW,wantedH);
+            parentWindow->addToDesktop(parentWindow->getDesktopWindowStyleFlags());
+        }
+        updateWindowLimits();
+        // The initial attach may trigger host/plug-in size negotiations.
+        // Restore the original requested client size, not the transient
+        // negotiation's clamped minimum.
+        if (cached || !placeholder) {
+            if (auto* window = findParentComponentOfClass<DocumentWindow>())
+                window->setContentComponentSize(wantedW,wantedH);
+            setSize(wantedW,wantedH);
+        } else {
+            fitContent();
+        }
         resized();
     }
     bool showsSimple() const { return simple; }
     bool canResize() const { return content->isResizable(); }
+    void updateWindowLimits() {
+        if (auto* window = findParentComponentOfClass<DocumentWindow>()) {
+            auto minimum = juce::Rectangle<int>(0,0,1,1);
+            if (auto* constraints = content->getConstrainer())
+                constraints->checkBounds(minimum,content->getLocalBounds(),
+                    juce::Rectangle<int>(0,0,16384,16384),false,false,true,true);
+            const auto border = window->getContentComponentBorder();
+            // Desktop JUCE constraints apply to the frame-inclusive rectangle,
+            // whereas Component::getBounds() reports the client rectangle.
+            auto frame = BorderSize<int>{};
+            if (auto* peer = window->getPeer())
+                if (const auto size = peer->getFrameSizeIfPresent()) frame = *size;
+            const int minW = std::max(285,minimum.getWidth()) + std::max(0,border.getLeftAndRight()) + frame.getLeftAndRight();
+            const int minH = std::max(90,minimum.getHeight()+34) + std::max(0,border.getTopAndBottom()) + frame.getTopAndBottom();
+            window->setResizeLimits(minW,minH,std::max(16384,minW),std::max(16384,minH));
+        }
+    }
     void resized() override {
         const ScopedValueSetter<bool> guard(layingOut,true);
         auto area = getLocalBounds();
         auto toolbar = area.removeFromTop(34);
         button.setBounds(toolbar.removeFromLeft(toolbar.getWidth()/2).reduced(3));
         modeButton.setBounds(toolbar.reduced(3));
-        if (content) {
-            if (simple || content->isResizable()) content->setBounds(area);
-            else content->setTopLeftPosition(area.getX(),area.getY());
+        if (content && content->getParentComponent()==this) {
+            if (simple || content->isResizable()) {
+                // VST3 constrainers may replace the whole rectangle with
+                // plug-in-local coordinates. Keep the host toolbar clear.
+                content->setBoundsConstrained(area);
+            }
+            content->setTopLeftPosition(area.getX(),area.getY());
         }
     }
     bool keyPressed(const KeyPress& key) override {
@@ -428,6 +489,7 @@ private:
     }
     AudioPluginInstance& plugin;
     bool& simplePreference;
+    juce::Rectangle<int> nativeSize;
     bool layingOut = false, simple = false;
     std::unique_ptr<AudioProcessorEditor> content;
     std::function<void()> emergencyMute;
@@ -435,13 +497,20 @@ private:
 };
 struct Editor final : DocumentWindow {
     explicit Editor(AudioPluginInstance& fx,bool& simple,int row,std::function<void()> mute)
-        : DocumentWindow(String(row+1) + "  " + fx.getName(), Colours::darkgrey, DocumentWindow::closeButton), plugin(&fx) {
+        : DocumentWindow(String(row+1) + "  " + fx.getName(), Colours::darkgrey, DocumentWindow::closeButton,false), plugin(&fx) {
         setUsingNativeTitleBar(true);
         auto* panel = new EditorPanel(fx,simple,std::move(mute));
-        setResizable(panel->canResize(),false);
+        const bool flexible = panel->canResize();
+        setTitleBarButtonsRequired(DocumentWindow::closeButton |
+            (flexible ? DocumentWindow::maximiseButton : 0),false);
+        setResizable(flexible,false);
         setContentOwned(panel,true);
         centreWithSize(getWidth(),getHeight());
+        // Attach only after a valid initial client area and window style exist.
+        addToDesktop(getDesktopWindowStyleFlags());
+        panel->updateWindowLimits();
         setVisible(true);
+        panel->updateWindowLimits();
     }
     void closeButtonPressed() override { setVisible(false); }
     AudioPluginInstance* const plugin;
