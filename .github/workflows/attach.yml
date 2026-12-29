@@ -1,0 +1,30 @@
+name: Attach verified 0.7.0 artifacts to draft
+on:
+  push:
+    branches: [publish/v0.7.0]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 3eb1e025395bd602869450acfc14aced04ec3bfd
+          persist-credentials: false
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view v0.7.0 --json isDraft -q .isDraft)" = true
+          test "$(gh api repos/lucuha/live-vst-host/git/ref/tags/v0.7.0 -q .object.sha)" = "$(git rev-parse HEAD)"
+          gh api repos/lucuha/live-vst-host/actions/artifacts/18192632334/zip > "$RUNNER_TEMP/artifact.zip"
+          echo "036b1f0a686f097766962f1be6bd5b43710136a96dd246f4298ca84febddb7ce  $RUNNER_TEMP/artifact.zip" | sha256sum -c -
+          unzip "$RUNNER_TEMP/artifact.zip" "Live Guitar Host.exe"
+          git archive --format=zip -o Live-Guitar-Host-0.7.0-Source.zip HEAD
+          zip -9 Live-Guitar-Host-0.7.0-Windows-x64.zip 'Live Guitar Host.exe' LICENSE NOTICE.md README.md PERF-VALIDATION.md
+          sha256sum Live-Guitar-Host-*.zip >SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload v0.7.0 Live-Guitar-Host-*.zip SHA256SUMS.txt
