@@ -125,6 +125,260 @@ struct FxRow final : Component
     TextButton toggle, edit { "Edit" }, midi { "MIDI" }, route { "Route" }, up { "Up" }, down { "Down" }, remove { "Remove" };
 };
 
+class SignalMap final : public Component
+{
+    struct Node
+    {
+        int index, parent, depth;
+        String title, mode, destination;
+        bool bypass;
+        bool operator== (const Node&) const = default;
+    };
+    std::vector<Node> nodes;
+    static constexpr int heightPerNode = 42;
+
+    int pressed = -1;
+    bool dragging = false;
+    Point<int> cursor;
+    static constexpr int header = 28;
+
+    Point<int> port (int row) const
+    {
+        const int step = jlimit (9, 24, (getWidth() - 390) / 16);
+        return { 10 + step * nodes[(size_t) row].depth, header + row * heightPerNode + heightPerNode / 2 };
+    }
+
+    int rowAt (Point<int> p) const
+    {
+        if (!getLocalBounds().contains (p) || p.y < header) return -1;
+        // JUCE continues delivering captured mouse events outside the viewport.
+        if (auto* view = findParentComponentOfClass<Viewport>(); view && !view->getViewArea().contains (p))
+            return -1;
+        const int row = (p.y - header) / heightPerNode;
+        return row < (int) nodes.size() && p.x >= port (row).x - 4 ? row : -1;
+    }
+
+    // A shared vertical segment leads to the next branch arrow below the pointer.
+    int wireAt (Point<int> p) const
+    {
+        for (int i = 1; i < (int) nodes.size(); ++i)
+        {
+            const auto a = port (nodes[(size_t) i].parent), b = port (i);
+            if ((std::abs (p.x - a.x) <= 4 && p.y > a.y + 4 && p.y <= b.y)
+                || (std::abs (p.y - b.y) <= 5 && p.x >= a.x && p.x <= b.x + 5))
+                return i;
+        }
+        return -1;
+    }
+
+    bool canSend (int from, int to) const
+    {
+        return from >= 0 && to > 0 && nodes[(size_t) from].index < nodes[(size_t) to].index
+            && nodes[(size_t) to].parent != from;
+    }
+
+public:
+    std::function<void(int, int)> connect;
+    std::function<void(int)> openMenu;
+
+    void cancelGesture()
+    {
+        if (dragging) beginDragAutoRepeat (0);
+        pressed = -1;
+        dragging = false;
+        repaint();
+    }
+
+    void mouseDown (const MouseEvent& e) override
+    {
+        cancelGesture();
+        if (e.mods.isPopupMenu())
+        {
+            int row = wireAt (e.getPosition());
+            if (row < 0) row = rowAt (e.getPosition());
+            if (row >= 0) openMenu (nodes[(size_t) row].index);
+        }
+        else if (e.mods.isLeftButtonDown())
+            pressed = rowAt (e.getPosition());
+    }
+
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (pressed < 0 || (!dragging && !e.mouseWasDraggedSinceMouseDown())) return;
+        if (!dragging) beginDragAutoRepeat (40);
+        dragging = true;
+        if (auto* view = findParentComponentOfClass<Viewport>())
+        {
+            const auto p = e.getEventRelativeTo (view).getPosition();
+            view->autoScroll (p.x, p.y, 24, 12);
+        }
+        cursor = getLocalPoint (nullptr, e.getScreenPosition());
+        repaint();
+    }
+
+    void mouseUp (const MouseEvent& e) override
+    {
+        finishGesture (e.getPosition(), dragging || e.mouseWasDraggedSinceMouseDown());
+    }
+
+private:
+    void finishGesture (Point<int> p, bool drag)
+    {
+        const int from = pressed, to = rowAt (p);
+        cancelGesture();
+        if (from < 0) return;
+        if (drag && canSend (from, to))
+            connect (nodes[(size_t) from].index, nodes[(size_t) to].index);
+        else if (!drag && from == to)
+            openMenu (nodes[(size_t) from].index);
+    }
+
+public:
+    static bool smokeCheck()
+    {
+        SignalMap map;
+        std::vector<LiveEngine::PluginInfo> fx (4);
+        fx[2].source = 0;
+        fx[3].source = 1;
+        map.update (fx); // Display order is INPUT, #1, #2, #4, #3.
+        map.setSize (540, map.contentHeight());
+        const auto arrow = Point<int> (map.port (2).x, map.port (3).y - 12);
+        if (map.wireAt (arrow) != 3 || map.wireAt (map.port (4)) != 4) return false;
+        int calls = 0;
+        map.connect = [&] (int source, int target)
+        {
+            calls += source == 2 && target == 3 ? 1 : 100;
+        };
+        map.pressed = 4;
+        map.finishGesture (map.port (3), true);
+        // Reverse, duplicate, self and outside drops must leave the graph alone.
+        for (int source : { 3, 2, 4 })
+        {
+            map.pressed = source;
+            map.finishGesture (map.port (source == 2 ? 3 : 4), true);
+        }
+        map.pressed = 0;
+        map.finishGesture ({ -1, -1 }, true);
+        if (calls != 1 || !map.canSend (0, 3) || map.canSend (0, 1)) return false;
+
+        Viewport view;
+        view.setSize (580, 130);
+        view.setViewedComponent (&map, false);
+        map.pressed = 0;
+        map.finishGesture (map.port (4), true);
+        if (calls != 1 || map.rowAt (map.port (1)) != 1) return false;
+        view.setViewPosition (0, map.getHeight());
+        if (map.rowAt (map.port (4)) != 4 || map.rowAt (map.port (0)) != -1) return false;
+
+        // A preset replacement must invalidate the in-flight gesture.
+        map.pressed = 0;
+        map.dragging = true;
+        map.cancelGesture();
+        map.finishGesture (map.port (4), true);
+        return calls == 1 && !map.dragging;
+    }
+
+    int contentHeight() const { return header + (int) nodes.size() * heightPerNode; }
+
+    void update (const std::vector<LiveEngine::PluginInfo>& fx)
+    {
+        // Children are indexed by source + 1, with host input at zero.
+        std::vector<std::vector<int>> children (fx.size() + 1);
+        for (int i = 0; i < (int) fx.size(); ++i)
+        {
+            const int source = fx[(size_t) i].source;
+            children[(size_t) (source == LiveEngine::previousEffect ? i : source + 1)].push_back (i);
+        }
+
+        std::vector<Node> next;
+        const auto visit = [&] (auto& self, int index, int parent, int depth) -> void
+        {
+            const auto& sends = children[(size_t) (index + 1)];
+            const int row = (int) next.size();
+            Node node { index, parent, depth, "INPUT", {}, {}, false };
+            if (index >= 0)
+            {
+                const auto& effect = fx[(size_t) index];
+                const char* modes[] = { "Stereo", "L only", "R only", "Swap L/R" };
+                const int source = effect.source == LiveEngine::previousEffect ? index - 1 : effect.source;
+                const String from = source < 0 ? String ("IN") : "#" + String (source + 1);
+                node.title = from + "  >  #" + String (index + 1) + "   " + effect.name;
+                node.bypass = effect.bypassed;
+                node.mode = node.bypass ? "Bypass" : modes[(int) effect.mode];
+                if (effect.isReturn)
+                    node.destination = String (effect.returnLevel * 0.1, 1) + " dB  >  MIX  >  OUT";
+            }
+            if (sends.empty() && node.destination.isEmpty()) node.destination = ">  OUTPUT";
+            next.push_back (node);
+            // Keep the last child on the trunk so serial chains stay aligned.
+            for (int child : sends)
+                self (self, child, row, depth + (child != sends.back() ? 1 : 0));
+        };
+        visit (visit, -1, -1, 0);
+        if (next != nodes)
+        {
+            nodes = std::move (next);
+            cancelGesture();
+        }
+    }
+
+    void paint (Graphics& g) override
+    {
+        g.setFont (14.0f);
+        g.setColour (dim);
+        g.drawText ("Drag to connect   /   Click to edit   /   Right-click a wire to disconnect",
+                    10, 0, getWidth() - 12, header, Justification::centredLeft);
+        g.setFont (15.0f);
+        const int target = dragging ? rowAt (cursor) : -1;
+        for (int i = 0; i < (int) nodes.size(); ++i)
+        {
+            const auto& node = nodes[(size_t) i];
+            const int x = port (i).x, y = port (i).y;
+            g.setColour (mint);
+            if (node.parent >= 0)
+            {
+                const int px = port (node.parent).x;
+                const int py = port (node.parent).y;
+                g.fillRect (px - 1, py, 2, y - py);
+                g.fillRect (px, y - 1, x - px, 2);
+                g.fillPath (arrowAt (px, y - 9));
+            }
+            g.fillEllipse ((float) x - 4, (float) y - 4, 8.f, 8.f);
+            auto line = Rectangle<int> (x + 10, y - 18, getWidth() - x - 14, 36);
+            g.setColour (surface);
+            g.fillRoundedRectangle (line.toFloat(), 6);
+            if (dragging && (i == pressed || i == target || canSend (pressed, i)))
+            {
+                const bool valid = canSend (pressed, i);
+                g.setColour (i == pressed ? amber : i == target ? (valid ? mint : red) : mint.withAlpha (0.4f));
+                g.drawRoundedRectangle (line.toFloat(), 6, i == target ? 2.5f : 1.f);
+            }
+            line.reduce (8, 0);
+            g.setColour (amber);
+            if (node.destination.isNotEmpty())
+                g.drawText (node.destination, line.removeFromRight (node.destination.contains ("MIX") ? 164 : 88),
+                            Justification::centredRight);
+            g.setColour (node.bypass ? dim : mint);
+            g.drawText (node.mode, line.removeFromRight (80), Justification::centredRight);
+            g.setColour (node.bypass ? dim : paper);
+            g.drawText (node.title, line, Justification::centredLeft);
+        }
+        if (dragging)
+        {
+            g.setColour (canSend (pressed, target) ? mint : amber);
+            g.drawArrow (Line<float> (port (pressed).toFloat(), cursor.toFloat()), 2, 9, 10);
+        }
+    }
+
+private:
+    static Path arrowAt (float x, float y)
+    {
+        Path p;
+        p.addTriangle (x - 4, y - 5, x + 4, y - 5, x, y);
+        return p;
+    }
+};
+
 class LivePanel final : public Component, public FileDragAndDropTarget, private Timer
 {
 public:
@@ -142,14 +396,31 @@ public:
         label (board, device, 15, dim);
         label (board, transport, 14, paper);
         label (board, bankTitle, 16, mint);
-        label (board, chainTitle, 17, mint);
+        board.addAndMakeVisible (mapButton);
         label (board, latency, 15, paper);
         label (board, statusLine, 15, dim);
         label (board, empty, 21, dim);
         label (board, slotTitle, 14, dim);
         empty.setJustificationType (Justification::centred);
         empty.setText ("Drop a .vst3 or x64 VST2 .dll here", dontSendNotification);
-        chainTitle.setText ("SIGNAL CHAIN", dontSendNotification);
+        signalMap.setViewportIgnoreDragFlag (true);
+        signalMap.connect = [this] (int from, int to)
+        {
+            if (rackIsCurrent())
+                report (engine.setSend (from, to, true), "Routing changed. Save to keep it.");
+        };
+        signalMap.openMenu = [this] (int index)
+        {
+            if (rackIsCurrent()) routingMenu (index, signalMap);
+        };
+        mapButton.onClick = [this]
+        {
+            signalMap.cancelGesture();
+            const bool show = viewport.getViewedComponent() == &rack;
+            mapButton.setButtonText (show ? "FX rack" : "Signal map");
+            viewport.setViewedComponent (show ? static_cast<Component*> (&signalMap) : &rack, false);
+            refreshChain();
+        };
         for (auto* b : { &previous, &next, &add, &settings, &mute, &save, &load, &prepare, &inputSend })
             board.addAndMakeVisible (*b);
         board.addAndMakeVisible (viewport);
@@ -267,6 +538,11 @@ public:
 
     bool smokeCheck()
     {
+        if (!SignalMap::smokeCheck()) return false;
+        mapButton.onClick();
+        if (viewport.getViewedComponent() != &signalMap || empty.isVisible() || signalMap.getHeight() <= 0) return false;
+        mapButton.onClick();
+        if (viewport.getViewedComponent() != &rack) return false;
         if (! engine.muted() || previous.isEnabled() || ! next.isEnabled()) return false;
         if (autoResume.getToggleState() || engine.autoResume()) return false;
         autoResume.setToggleState (true, dontSendNotification);
@@ -381,7 +657,7 @@ public:
             slots[(size_t) i].setBounds (left.removeFromTop (left.getHeight() / (8 - i)).reduced (2));
         auto strip = area.removeFromTop (42);
         add.setBounds (strip.removeFromRight (125).reduced (2));
-        chainTitle.setBounds (strip.removeFromLeft (115));
+        mapButton.setBounds (strip.removeFromLeft (115).reduced (2));
         inputSend.setBounds (strip.removeFromRight (112).reduced (2));
         input.setBounds (strip.reduced (10, 3));
         area.removeFromTop (4);
@@ -642,6 +918,16 @@ private:
         if (index>=0)
         {
             const auto& node = fx[(size_t) index];
+            if (&anchor == &signalMap)
+            {
+                const int source = node.source == LiveEngine::previousEffect ? index - 1 : node.source;
+                menu.addSectionHeader ("#" + name (index));
+                if (source >= 0)
+                    menu.addItem (301, "Disconnect #" + String (source + 1) + " > #" + String (index + 1)
+                                       + " (reset to Host input)");
+                menu.addItem (302, "Bypass", true, node.bypassed);
+                menu.addSeparator();
+            }
             inputs.addItem (1,"Previous (serial)",true,node.source==LiveEngine::previousEffect);
             inputs.addItem (2,"Host input",true,node.source==LiveEngine::hostInput);
             for (int i=0; i<index; ++i) inputs.addItem (3+i,name(i),true,node.source==i);
@@ -662,10 +948,23 @@ private:
         if (index<0) menu = std::move(sends);
         else menu.addSubMenu ("Output sends",sends,index+1<count);
         if (!menu.getNumItems()) { report ("Add a VST first."); return; }
-        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&anchor),
-            [safe = SafePointer<LivePanel> (this), button = SafePointer<Component> (&anchor),index,serial,fx] (int id)
+        auto options = PopupMenu::Options().withTargetComponent (&anchor);
+        if (&anchor == &signalMap) options = options.withMousePosition();
+        const auto popupArea = &anchor == &signalMap
+            ? Rectangle<int> (1, 1).withPosition (Desktop::getMousePosition()) : anchor.getScreenBounds();
+        menu.showMenuAsync (options,
+            [safe = SafePointer<LivePanel> (this), button = SafePointer<Component> (&anchor),index,serial,fx,popupArea] (int id)
             {
                 if (!safe || !safe->engine.isCurrentChain(serial) || id<=0) return;
+                if (id == 301 || id == 302)
+                {
+                    const auto& node = fx[(size_t) index];
+                    const int source = node.source == LiveEngine::previousEffect ? index - 1 : node.source;
+                    safe->report (id == 301 ? safe->engine.setSend (source, index, false)
+                                            : safe->engine.setBypass (index, !node.bypassed),
+                                  "Effect changed. Save to keep it.");
+                    return;
+                }
                 if (id==300)
                 {
                     if (!button) return;
@@ -682,7 +981,7 @@ private:
                         safe->report (safe->engine.setReturnLevel(index,roundToInt(raw->getValue()*10)),
                                       "Return level changed. Save to keep it.");
                     };
-                    CallOutBox::launchAsynchronously (std::move(slider),button->getScreenBounds(),nullptr);
+                    CallOutBox::launchAsynchronously (std::move(slider),popupArea,nullptr);
                     return;
                 }
                 if (id>=200)
@@ -758,6 +1057,7 @@ private:
         const int rowHeight = showFxMeters.getToggleState() ? 152 : 130;
         rack.setSize (jmax (1, viewport.getWidth() - viewport.getScrollBarThickness() - 3),
                       jmax (1, (int) rows.size() * rowHeight));
+        signalMap.setSize (rack.getWidth(), signalMap.contentHeight());
         int y = 0;
         for (auto& row : rows)
         {
@@ -815,7 +1115,7 @@ private:
             row.down.setTitle ("Move effect " + String ((int) i + 1) + " " + fx.name + " down");
             row.title.setColour (Label::textColourId, fx.bypassed ? dim : paper);
             const char* modes[] = {"L/R","L only","R only","Swap"};
-            const auto source = fx.source==LiveEngine::previousEffect ? (i==0 ? "Input" : "Prev")
+            const auto source = fx.source==LiveEngine::previousEffect ? (i==0 ? String ("Input") : "#" + String ((int) i) + " (Prev)")
                               : fx.source<0 ? "Input" : "#" + String (fx.source+1);
             row.delay.setText (String(source) + " > " + modes[int(fx.mode)]
                 + (fx.isReturn ? " / Return " + String(fx.returnLevel * 0.1,1) + " dB" : String())
@@ -827,7 +1127,10 @@ private:
             row.up.setEnabled (i != 0);
             row.down.setEnabled (i + 1 < plugins.size());
         }
-        empty.setVisible (rows.empty());
+        const bool mapping = viewport.getViewedComponent() == &signalMap;
+        if (changed) signalMap.cancelGesture();
+        if (mapping) signalMap.update (plugins);
+        empty.setVisible (rows.empty() && ! mapping);
         positionRows();
     }
 
@@ -940,11 +1243,13 @@ private:
 
     LiveEngine engine;
     LookAndFeel_V4 theme;
+    TextButton mapButton { "Signal map" };
+    SignalMap signalMap;
     Component board, rack;
     Viewport viewport;
     std::vector<std::unique_ptr<FxRow>> rows;
     std::array<TextButton, 8> slots;
-    Label current, transport, device, statusLine, chainTitle, empty, bankTitle, latency, slotTitle;
+    Label current, transport, device, statusLine, empty, bankTitle, latency, slotTitle;
     Meter inMeter { "IN" }, outMeter { "OUT" };
     TextButton previous { "<" }, next { ">" }, settings { "Setup (mutes)" }, mute,
                add { "+  Add VST" }, load { "Recall" }, save { "Save" }, prepare { "Preload" };

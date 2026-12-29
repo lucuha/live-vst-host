@@ -1,0 +1,28 @@
+name: Windows x64
+on:
+  push:
+    branches: [main, feature/editable-signal-map]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned JUCE
+        shell: bash
+        run: |
+          git init "$RUNNER_TEMP/JUCE"
+          git -C "$RUNNER_TEMP/JUCE" fetch --depth=1 https://github.com/juce-framework/JUCE.git e929d107f59a7d14d826236bbe66fcc4ee46fdc8
+          git -C "$RUNNER_TEMP/JUCE" checkout FETCH_HEAD
+      - run: cmake -S . -B build -A x64 "-DLIVEHOST_JUCE_DIR=$env:RUNNER_TEMP/JUCE"
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-x64
+          path: build/LiveVstHost_artefacts/Release/Live Guitar Host.exe
+          if-no-files-found: error
